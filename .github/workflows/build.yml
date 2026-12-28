@@ -1,0 +1,1552 @@
+name: Build S25 Ambient Music (Hybrid + AMM Token)
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Android SDK & NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: >
+            platforms;android-35
+            build-tools;35.0.0
+            ndk;27.2.12479018
+            cmake;3.22.1
+
+      - name: Set up Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.11.1
+
+      - name: Scaffold Hybrid S25 Ambient Music Project
+        run: |
+          mkdir -p app/src/main/cpp \
+                   app/src/main/assets \
+                   app/src/main/res/drawable \
+                   app/src/main/res/xml \
+                   app/src/main/java/com/s25/ambientmusic/core \
+                   app/src/main/java/com/s25/ambientmusic/service \
+                   app/src/main/java/com/s25/ambientmusic/smartspacer \
+                   app/src/main/java/com/s25/ambientmusic/ui
+
+          # 1. Download official 16kHz waveform YAMNet TFLite model
+          curl -fsSL -o app/src/main/assets/yamnet.tflite \
+            https://huggingface.co/thelou1s/yamnet/resolve/main/lite-model_yamnet_tflite_1.tflite
+
+          # 2. Root Gradle files
+          cat << 'EOF' > settings.gradle.kts
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "S25AmbientMusic"
+          include(":app")
+          EOF
+
+          cat << 'EOF' > gradle.properties
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          EOF
+
+          cat << 'EOF' > build.gradle.kts
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+          }
+          EOF
+
+          # 3. ProGuard / R8 rules
+          cat << 'EOF' > app/proguard-rules.pro
+          -keep class com.s25.ambientmusic.core.NativeAudioUtils { *; }
+          -keep class com.s25.ambientmusic.smartspacer.** { *; }
+          -keep class com.s25.ambientmusic.service.** { *; }
+          -keep class com.s25.ambientmusic.ui.** { *; }
+          -keep class org.tensorflow.lite.** { *; }
+          -keep class com.kieronquinn.app.smartspacer.sdk.** { *; }
+          -keep class rikka.shizuku.** { *; }
+          -dontwarn okhttp3.**
+          -dontwarn okio.**
+          -dontwarn javax.annotation.**
+          EOF
+
+          # 4. App Gradle build file (R8 shrunk, 16KB aligned, arm64-v8a only)
+          cat << 'EOF' > app/build.gradle.kts
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.s25.ambientmusic"
+              compileSdk = 35
+              ndkVersion = "27.2.12479018"
+
+              defaultConfig {
+                  applicationId = "com.s25.ambientmusic"
+                  minSdk = 34
+                  targetSdk = 35
+                  versionCode = 6
+                  versionName = "1.5-s25-amm-token"
+
+                  ndk {
+                      abiFilters += "arm64-v8a"
+                  }
+                  externalNativeBuild {
+                      cmake {
+                          cppFlags += "-O3 -std=c++17"
+                      }
+                  }
+              }
+
+              buildTypes {
+                  debug {
+                      isMinifyEnabled = true
+                      isShrinkResources = true
+                      proguardFiles(
+                          getDefaultProguardFile("proguard-android-optimize.txt"),
+                          "proguard-rules.pro"
+                      )
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+
+              externalNativeBuild {
+                  cmake {
+                      path = file("src/main/cpp/CMakeLists.txt")
+                      version = "3.22.1"
+                  }
+              }
+
+              androidResources {
+                  noCompress += "tflite"
+              }
+
+              packaging {
+                  jniLibs {
+                      useLegacyPackaging = false
+                  }
+                  resources {
+                      excludes += "/META-INF/{AL2.0,LGPL2.1,INDEX.LIST,DEPENDENCIES}"
+                  }
+              }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.15.0")
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("com.google.android.material:material:1.12.0")
+              implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+              implementation("com.google.ai.edge.litert:litert:1.4.0")
+              implementation("com.kieronquinn.smartspacer:sdk-plugin:1.1.2")
+              implementation("com.squareup.okhttp3:okhttp:4.12.0")
+              implementation("dev.rikka.shizuku:api:13.1.5")
+              implementation("dev.rikka.shizuku:provider:13.1.5")
+          }
+          EOF
+
+          # 5. Native CMake & SM8750 Core Pinning (cpu0..cpu5) + C++ RMS Gate
+          cat << 'EOF' > app/src/main/cpp/CMakeLists.txt
+          cmake_minimum_required(VERSION 3.22.1)
+          project("s25affinity")
+
+          add_library(s25affinity SHARED native_affinity.cpp)
+          target_link_options(s25affinity PRIVATE "-Wl,-z,max-page-size=16384")
+          target_link_libraries(s25affinity log)
+          EOF
+
+          cat << 'EOF' > app/src/main/cpp/native_affinity.cpp
+          #include <jni.h>
+          #include <sched.h>
+          #include <cmath>
+          #include <cstdint>
+
+          extern "C" JNIEXPORT jboolean JNICALL
+          Java_com_s25_ambientmusic_core_NativeAudioUtils_pinToEfficiencyCluster(JNIEnv *, jobject) {
+              cpu_set_t cpuset;
+              CPU_ZERO(&cpuset);
+              for (int core = 0; core <= 5; ++core) {
+                  CPU_SET(core, &cpuset);
+              }
+              return sched_setaffinity(0, sizeof(cpu_set_t), &cpuset) == 0 ? JNI_TRUE : JNI_FALSE;
+          }
+
+          extern "C" JNIEXPORT jfloat JNICALL
+          Java_com_s25_ambientmusic_core_NativeAudioUtils_computeRmsDbfs(
+                  JNIEnv *env, jobject, jshortArray pcmData, jint length) {
+              if (length <= 0) return -100.0f;
+              jshort *samples = env->GetShortArrayElements(pcmData, nullptr);
+              double sumSq = 0.0;
+              for (int i = 0; i < length; ++i) {
+                  double norm = static_cast<double>(samples[i]) / 32768.0;
+                  sumSq += norm * norm;
+              }
+              env->ReleaseShortArrayElements(pcmData, samples, JNI_ABORT);
+              double rms = std::sqrt(sumSq / static_cast<double>(length));
+              return rms > 1e-6 ? static_cast<jfloat>(20.0 * std::log10(rms)) : -100.0f;
+          }
+          EOF
+
+          # 6. Pixel Now Playing Exact Music Note Vector Icon
+          cat << 'EOF' > app/src/main/res/drawable/ic_pixel_music_note.xml
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="18dp"
+              android:height="18dp"
+              android:viewportWidth="24"
+              android:viewportHeight="24">
+              <path
+                  android:fillColor="#FFFFFFFF"
+                  android:pathData="M12,3v10.55c-0.59,-0.34 -1.27,-0.55 -2,-0.55 -2.21,0 -4,1.79 -4,4s1.79,4 4,4 4,-1.79 4,-4V7h4V3h-6z" />
+          </vector>
+          EOF
+
+          # 7. Accessibility config for Pixel Lock Screen overlay
+          cat << 'EOF' > app/src/main/res/xml/lockscreen_pill_config.xml
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagDefault"
+              android:notificationTimeout="500" />
+          EOF
+
+          # 8. AndroidManifest.xml
+          cat << 'EOF' > app/src/main/AndroidManifest.xml
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <queries>
+                  <package android:name="com.music.bitchord" />
+                  <package android:name="com.kieronquinn.app.ambientmusicmod" />
+                  <package android:name="com.google.android.as" />
+                  <package android:name="moe.shizuku.privileged.api" />
+              </queries>
+
+              <application
+                  android:allowBackup="false"
+                  android:icon="@drawable/ic_pixel_music_note"
+                  android:label="Now Playing S25"
+                  android:theme="@style/Theme.Material3.Dark.NoActionBar">
+
+                  <activity
+                      android:name=".ui.MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <provider
+                      android:name="rikka.shizuku.ShizukuProvider"
+                      android:authorities="${applicationId}.shizuku"
+                      android:multiprocess="false"
+                      android:enabled="true"
+                      android:exported="true"
+                      android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+
+                  <service
+                      android:name=".service.AmbientListeningService"
+                      android:exported="false"
+                      android:foregroundServiceType="microphone" />
+
+                  <service
+                      android:name=".service.AmmBridgeListener"
+                      android:exported="true"
+                      android:label="Now Playing Offline DB Bridge"
+                      android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.service.notification.NotificationListenerService" />
+                      </intent-filter>
+                  </service>
+
+                  <provider
+                      android:name=".smartspacer.NowPlayingTargetProvider"
+                      android:authorities="${applicationId}.smartspacer.target"
+                      android:exported="true"
+                      android:permission="com.kieronquinn.app.smartspacer.permission.ACCESS_SMARTSPACER_TARGETS">
+                      <intent-filter>
+                          <action android:name="com.kieronquinn.app.smartspacer.TARGET" />
+                      </intent-filter>
+                  </provider>
+
+                  <service
+                      android:name=".ui.LockScreenOverlayService"
+                      android:exported="true"
+                      android:label="Now Playing Lock Screen"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/lockscreen_pill_config" />
+                  </service>
+              </application>
+          </manifest>
+          EOF
+
+          # 9. NativeAudioUtils.kt
+          cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/core/NativeAudioUtils.kt
+          package com.s25.ambientmusic.core
+
+          object NativeAudioUtils {
+              init {
+                  System.loadLibrary("s25affinity")
+              }
+              external fun pinToEfficiencyCluster(): Boolean
+              external fun computeRmsDbfs(pcmData: ShortArray, length: Int): Float
+          }
+          EOF
+
+          # 10. ShizukuOptimizer.kt
+          cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/core/ShizukuOptimizer.kt
+          package com.s25.ambientmusic.core
+
+          import android.content.Context
+          import android.content.pm.PackageManager
+          import rikka.shizuku.Shizuku
+
+          object ShizukuOptimizer {
+              const val REQ_CODE = 2025
+
+              fun isAvailable(): Boolean = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+
+              fun hasPermission(): Boolean = runCatching {
+                  isAvailable() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+              }.getOrDefault(false)
+
+              fun requestPermission() {
+                  if (isAvailable() && !hasPermission()) {
+                      Shizuku.requestPermission(REQ_CODE)
+                  }
+              }
+
+              fun runShellCommand(cmd: String): Boolean {
+                  if (!hasPermission()) return false
+                  return runCatching {
+                      val method = Shizuku::class.java.getDeclaredMethod(
+                          "newProcess",
+                          Array<String>::class.java,
+                          Array<String>::class.java,
+                          String::class.java
+                      ).apply { isAccessible = true }
+                      val proc = method.invoke(null, arrayOf("sh", "-c", cmd), null, null) as Process
+                      proc.waitFor() == 0
+                  }.getOrDefault(false)
+              }
+
+              fun applyOneUiOptimizations(context: Context): Boolean {
+                  if (!hasPermission()) return false
+                  val pkg = context.packageName
+                  val cmds = listOf(
+                      "dumpsys deviceidle whitelist +$pkg",
+                      "cmd appops set $pkg RUN_IN_BACKGROUND allow",
+                      "cmd appops set $pkg RUN_ANY_IN_BACKGROUND allow",
+                      "cmd appops set $pkg RECORD_AUDIO allow"
+                  )
+                  return cmds.all { runShellCommand(it) }
+              }
+          }
+          EOF
+
+          # 11. AmmTrigger.kt (Passes your AMM External Access Token)
+          cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/core/AmmTrigger.kt
+          package com.s25.ambientmusic.core
+
+          import android.content.Context
+          import android.content.Intent
+
+          object AmmTrigger {
+              private const val AMM_PKG = "com.kieronquinn.app.ambientmusicmod"
+              private const val AMM_ACTION_RECOGNIZE = "com.kieronquinn.app.ambientmusicmod.action.RECOGNIZE"
+
+              fun isAmmInstalled(context: Context): Boolean {
+                  return runCatching {
+                      context.packageManager.getPackageInfo(AMM_PKG, 0)
+                      true
+                  }.getOrDefault(false)
+              }
+
+              fun triggerOfflineRecognition(context: Context): Boolean {
+                  if (!isAmmInstalled(context)) return false
+                  val token = NowPlayingStore.getAmmToken(context)
+
+                  runCatching {
+                      val intent = Intent(AMM_ACTION_RECOGNIZE).apply {
+                          setPackage(AMM_PKG)
+                          if (token.isNotEmpty()) {
+                              putExtra("token", token)
+                              putExtra("EXTRA_TOKEN", token)
+                          }
+                      }
+                      context.sendBroadcast(intent)
+                  }
+
+                  if (ShizukuOptimizer.hasPermission()) {
+                      val tokenArg = if (token.isNotEmpty()) " --es token \"$token\"" else ""
+                      ShizukuOptimizer.runShellCommand(
+                          "am broadcast -a $AMM_ACTION_RECOGNIZE -p $AMM_PKG$tokenArg"
+                      )
+                  }
+                  return true
+              }
+          }
+          EOF
+
+          # 12. BitChordLauncher.kt
+          cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/core/BitChordLauncher.kt
+          package com.s25.ambientmusic.core
+
+          import android.content.Context
+          import android.content.Intent
+          import android.net.Uri
+
+          object BitChordLauncher {
+              const val BITCHORD_PACKAGE = "com.music.bitchord"
+
+              fun createIntent(context: Context, title: String, artist: String): Intent {
+                  val query = Uri.encode("$title $artist")
+                  val ytMusicUri = Uri.parse("https://music.youtube.com/search?q=$query")
+
+                  val bitchordIntent = Intent(Intent.ACTION_VIEW, ytMusicUri).apply {
+                      setPackage(BITCHORD_PACKAGE)
+                      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  }
+
+                  val canHandle = context.packageManager.resolveActivity(bitchordIntent, 0) != null
+                  return if (canHandle) {
+                      bitchordIntent
+                  } else {
+                      Intent(Intent.ACTION_VIEW, ytMusicUri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  }
+              }
+          }
+          EOF
+
+          # 13. NowPlayingStore.kt (Pre-configured with your AMM External Access Token)
+          cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/core/NowPlayingStore.kt
+          package com.s25.ambientmusic.core
+
+          import android.content.Context
+          import org.json.JSONArray
+          import org.json.JSONObject
+
+          object NowPlayingStore {
+              private const val PREFS = "now_playing_state"
+              private const val KEY_HISTORY = "history_json"
+              private const val DEFAULT_AMM_TOKEN = "O6pFdc1HqBcmd-EhXWt0rA"
+              private const val EXPIRY_MS = 180_000L
+              private const val MAX_HISTORY = 200
+              private const val DEDUP_WINDOW_MS = 300_000L
+
+              data class Track(val title: String, val artist: String, val source: String, val timestamp: Long)
+
+              fun update(context: Context, title: String, artist: String, source: String) {
+                  val now = System.currentTimeMillis()
+                  val sp = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                  sp.edit()
+                      .putString("title", title)
+                      .putString("artist", artist)
+                      .putString("source", source)
+                      .putLong("ts", now)
+                      .apply()
+                  appendHistory(context, Track(title, artist, source, now))
+              }
+
+              fun clearCurrent(context: Context) {
+                  context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                      .remove("title")
+                      .remove("artist")
+                      .remove("source")
+                      .remove("ts")
+                      .apply()
+              }
+
+              fun current(context: Context): Track? {
+                  val sp = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                  val ts = sp.getLong("ts", 0L)
+                  if (System.currentTimeMillis() - ts > EXPIRY_MS) return null
+                  val title = sp.getString("title", null) ?: return null
+                  val artist = sp.getString("artist", "") ?: ""
+                  val source = sp.getString("source", "online") ?: "online"
+                  return Track(title, artist, source, ts)
+              }
+
+              fun hasRecentOfflineMatch(context: Context, windowMs: Long = 90_000L): Boolean {
+                  val sp = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                  val source = sp.getString("source", "")
+                  val ts = sp.getLong("ts", 0L)
+                  return source == "offline_db" && (System.currentTimeMillis() - ts) < windowMs
+              }
+
+              fun getHistory(context: Context): List<Track> {
+                  val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                      .getString(KEY_HISTORY, "[]") ?: "[]"
+                  val arr = runCatching { JSONArray(raw) }.getOrElse { JSONArray() }
+                  val list = ArrayList<Track>(arr.length())
+                  for (i in 0 until arr.length()) {
+                      val obj = arr.optJSONObject(i) ?: continue
+                      list.add(
+                          Track(
+                              title = obj.optString("title", ""),
+                              artist = obj.optString("artist", ""),
+                              source = obj.optString("source", "online"),
+                              timestamp = obj.optLong("ts", 0L)
+                          )
+                      )
+                  }
+                  return list
+              }
+
+              fun clearHistory(context: Context) {
+                  context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                      .putString(KEY_HISTORY, "[]")
+                      .apply()
+              }
+
+              private fun appendHistory(context: Context, track: Track) {
+                  val list = getHistory(context).toMutableList()
+                  val latest = list.firstOrNull()
+                  if (latest != null &&
+                      latest.title.equals(track.title, ignoreCase = true) &&
+                      latest.artist.equals(track.artist, ignoreCase = true) &&
+                      (track.timestamp - latest.timestamp) < DEDUP_WINDOW_MS
+                  ) {
+                      return
+                  }
+                  list.add(0, track)
+                  val trimmed = if (list.size > MAX_HISTORY) list.subList(0, MAX_HISTORY) else list
+                  val arr = JSONArray()
+                  for (item in trimmed) {
+                      arr.put(
+                          JSONObject().apply {
+                              put("title", item.title)
+                              put("artist", item.artist)
+                              put("source", item.source)
+                              put("ts", item.timestamp)
+                          }
+                      )
+                  }
+                  context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                      .putString(KEY_HISTORY, arr.toString())
+                      .apply()
+              }
+
+              fun getAmmToken(context: Context): String {
+                  return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                      .getString("amm_token", DEFAULT_AMM_TOKEN)?.trim() ?: DEFAULT_AMM_TOKEN
+              }
+
+              fun setAmmToken(context: Context, token: String) {
+                  context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                      .putString("amm_token", token.trim())
+                      .apply()
+              }
+
+              fun getApiToken(context: Context): String {
+                  return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                      .getString("audd_token", "test")?.ifBlank { "test" } ?: "test"
+              }
+
+              fun setApiToken(context: Context, token: String) {
+                  context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                      .putString("audd_token", token.trim().ifBlank { "test" })
+                      .apply()
+              }
+          }
+          EOF
+
+          # 14. AmmBridgeListener.kt
+          cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/service/AmmBridgeListener.kt
+          package com.s25.ambientmusic.service
+
+          import android.app.Notification
+          import android.service.notification.NotificationListenerService
+          import android.service.notification.StatusBarNotification
+          import com.s25.ambientmusic.core.NowPlayingStore
+
+          class AmmBridgeListener : NotificationListenerService() {
+
+              companion object {
+                  private val NOW_PLAYING_PACKAGES = setOf(
+                      "com.kieronquinn.app.ambientmusicmod",
+                      "com.google.android.as"
+                  )
+              }
+
+              override fun onNotificationPosted(sbn: StatusBarNotification?) {
+                  val pkg = sbn?.packageName ?: return
+                  if (pkg !in NOW_PLAYING_PACKAGES) return
+
+                  val extras = sbn.notification?.extras ?: return
+                  val rawTitle = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+                  val rawText = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+
+                  if (rawTitle.isEmpty() || rawTitle.contains("Ambient Music", ignoreCase = true) ||
+                      rawTitle.contains("Now Playing", ignoreCase = true) ||
+                      rawTitle.contains("Downloading", ignoreCase = true)
+                  ) {
+                      return
+                  }
+
+                  val (title, artist) = if (rawTitle.contains(" by ")) {
+                      val parts = rawTitle.split(" by ", limit = 2)
+                      parts[0].trim() to parts[1].trim()
+                  } else if (rawText.isNotEmpty() && !rawText.contains("Tap to", ignoreCase = true)) {
+                      rawTitle to rawText
+                  } else {
+                      return
+                  }
+
+                  if (title.isNotEmpty() && artist.isNotEmpty()) {
+                      NowPlayingStore.update(this, title, artist, source = "offline_db")
+                      AmbientListeningService.notifySurfaces(this)
+                  }
+              }
+          }
+          EOF
+
+          # 15. MusicGateYamnet.kt
+          cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/core/MusicGateYamnet.kt
+          package com.s25.ambientmusic.core
+
+          import android.content.Context
+          import org.tensorflow.lite.Interpreter
+          import java.io.FileInputStream
+          import java.nio.MappedByteBuffer
+          import java.nio.channels.FileChannel
+
+          class MusicGateYamnet(context: Context) {
+              private val interpreter: Interpreter
+              private val musicClassIndex = 137
+
+              init {
+                  val options = Interpreter.Options().apply {
+                      setNumThreads(2)
+                      setUseXNNPACK(true)
+                  }
+                  interpreter = Interpreter(loadModel(context, "yamnet.tflite"), options)
+              }
+
+              fun isMusicPlaying(pcm16k: ShortArray, threshold: Float = 0.35f): Boolean {
+                  val frameSize = 15600
+                  if (pcm16k.size < frameSize) return false
+
+                  val input = FloatArray(frameSize) { i -> pcm16k[i] / 32768.0f }
+                  val outShape = interpreter.getOutputTensor(0).shape()
+                  val scores = Array(outShape[0]) { FloatArray(outShape[1]) }
+
+                  interpreter.run(input, scores)
+                  val maxMusicProb = scores.maxOfOrNull { it[musicClassIndex] } ?: 0f
+                  return maxMusicProb >= threshold
+              }
+
+              fun close() = interpreter.close()
+
+              private fun loadModel(context: Context, assetName: String): MappedByteBuffer {
+                  val fd = context.assets.openFd(assetName)
+                  return FileInputStream(fd.fileDescriptor).channel.map(
+                      FileChannel.MapMode.READ_ONLY, fd.startOffset, fd.declaredLength
+                  )
+              }
+          }
+          EOF
+
+          # 16. AudDRecognizer.kt
+          cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/core/AudDRecognizer.kt
+          package com.s25.ambientmusic.core
+
+          import okhttp3.MediaType.Companion.toMediaType
+          import okhttp3.MultipartBody
+          import okhttp3.OkHttpClient
+          import okhttp3.Request
+          import okhttp3.RequestBody.Companion.toRequestBody
+          import org.json.JSONObject
+          import java.io.ByteArrayOutputStream
+          import java.nio.ByteBuffer
+          import java.nio.ByteOrder
+          import java.util.concurrent.TimeUnit
+
+          object AudDRecognizer {
+              private val client = OkHttpClient.Builder()
+                  .connectTimeout(10, TimeUnit.SECONDS)
+                  .readTimeout(15, TimeUnit.SECONDS)
+                  .build()
+
+              data class Match(val title: String, val artist: String)
+
+              fun recognize(pcm16k: ShortArray, apiToken: String): Match? {
+                  val wavBytes = encodeWav(pcm16k, sampleRate = 16000)
+                  val body = MultipartBody.Builder()
+                      .setType(MultipartBody.FORM)
+                      .addFormDataPart("api_token", apiToken)
+                      .addFormDataPart("file", "clip.wav", wavBytes.toRequestBody("audio/wav".toMediaType()))
+                      .build()
+
+                  val req = Request.Builder()
+                      .url("https://api.audd.io/")
+                      .post(body)
+                      .build()
+
+                  return runCatching {
+                      client.newCall(req).execute().use { resp ->
+                          if (!resp.isSuccessful) return null
+                          val json = JSONObject(resp.body?.string() ?: return null)
+                          val result = json.optJSONObject("result") ?: return null
+                          val title = result.optString("title", "").trim()
+                          val artist = result.optString("artist", "").trim()
+                          if (title.isNotEmpty()) Match(title, artist.ifEmpty { "Unknown Artist" }) else null
+                      }
+                  }.getOrNull()
+              }
+
+              private fun encodeWav(pcm: ShortArray, sampleRate: Int): ByteArray {
+                  val dataSize = pcm.size * 2
+                  val out = ByteArrayOutputStream(44 + dataSize)
+                  val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
+                      put("RIFF".toByteArray())
+                      putInt(36 + dataSize)
+                      put("WAVE".toByteArray())
+                      put("fmt ".toByteArray())
+                      putInt(16)
+                      putShort(1)
+                      putShort(1)
+                      putInt(sampleRate)
+                      putInt(sampleRate * 2)
+                      putShort(2)
+                      putShort(16)
+                      put("data".toByteArray())
+                      putInt(dataSize)
+                  }
+                  out.write(header.array())
+                  val pcmBuf = ByteBuffer.allocate(dataSize).order(ByteOrder.LITTLE_ENDIAN)
+                  for (s in pcm) pcmBuf.putShort(s)
+                  out.write(pcmBuf.array())
+                  return out.toByteArray()
+              }
+          }
+          EOF
+
+          # 17. AmbientListeningService.kt
+          cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/service/AmbientListeningService.kt
+          package com.s25.ambientmusic.service
+
+          import android.Manifest
+          import android.annotation.SuppressLint
+          import android.app.AlarmManager
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import android.content.IntentFilter
+          import android.media.AudioFormat
+          import android.media.AudioManager
+          import android.media.AudioRecord
+          import android.media.MediaRecorder
+          import android.os.IBinder
+          import android.os.Process
+          import android.os.SystemClock
+          import androidx.annotation.RequiresPermission
+          import androidx.core.app.NotificationCompat
+          import androidx.core.content.ContextCompat
+          import com.kieronquinn.app.smartspacer.sdk.provider.SmartspacerTargetProvider
+          import com.s25.ambientmusic.R
+          import com.s25.ambientmusic.core.AmmTrigger
+          import com.s25.ambientmusic.core.AudDRecognizer
+          import com.s25.ambientmusic.core.MusicGateYamnet
+          import com.s25.ambientmusic.core.NativeAudioUtils
+          import com.s25.ambientmusic.core.NowPlayingStore
+          import kotlinx.coroutines.CoroutineScope
+          import kotlinx.coroutines.SupervisorJob
+          import kotlinx.coroutines.asCoroutineDispatcher
+          import kotlinx.coroutines.cancel
+          import kotlinx.coroutines.delay
+          import kotlinx.coroutines.launch
+          import java.util.concurrent.Executors
+
+          class AmbientListeningService : Service() {
+
+              private val workerExecutor = Executors.newSingleThreadExecutor { r ->
+                  Thread({
+                      Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+                      NativeAudioUtils.pinToEfficiencyCluster()
+                      r.run()
+                  }, "S25-Ambient-DSP")
+              }
+              private val serviceScope = CoroutineScope(workerExecutor.asCoroutineDispatcher() + SupervisorJob())
+
+              private lateinit var yamnet: MusicGateYamnet
+              private lateinit var audioManager: AudioManager
+              private var consecutiveMisses = 0
+
+              private val screenReceiver = object : BroadcastReceiver() {
+                  override fun onReceive(context: Context, intent: Intent) {
+                      if (intent.action == Intent.ACTION_SCREEN_ON) {
+                          consecutiveMisses = 0
+                          triggerRecognitionCycle()
+                      }
+                  }
+              }
+
+              override fun onCreate() {
+                  super.onCreate()
+                  audioManager = getSystemService(AudioManager::class.java)
+                  yamnet = MusicGateYamnet(this)
+                  ContextCompat.registerReceiver(
+                      this,
+                      screenReceiver,
+                      IntentFilter(Intent.ACTION_SCREEN_ON),
+                      ContextCompat.RECEIVER_EXPORTED
+                  )
+                  startForeground(101, buildForegroundNotification())
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == ACTION_STOP) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  if (intent?.action == ACTION_POLL_TICK || intent == null) {
+                      triggerRecognitionCycle()
+                  }
+                  return START_STICKY
+              }
+
+              private fun triggerRecognitionCycle() {
+                  serviceScope.launch {
+                      if (NowPlayingStore.hasRecentOfflineMatch(this@AmbientListeningService, 90_000L)) {
+                          consecutiveMisses = 0
+                          scheduleNextWake(90_000L)
+                          return@launch
+                      }
+                      if (!shouldListenNow()) {
+                          scheduleNextWake(120_000L)
+                          return@launch
+                      }
+                      runPipeline()
+                  }
+              }
+
+              private fun shouldListenNow(): Boolean {
+                  if (audioManager.isMusicActive) return false
+                  if (audioManager.mode != AudioManager.MODE_NORMAL) return false
+                  if (audioManager.activeRecordingConfigurations.isNotEmpty()) return false
+                  return true
+              }
+
+              @SuppressLint("MissingPermission")
+              private suspend fun runPipeline() {
+                  val sampleRate = 16000
+                  val gateSamples = capturePcm(sampleRate, durationSec = 2) ?: run {
+                      scheduleNextWake(120_000L)
+                      return
+                  }
+                  if (NativeAudioUtils.computeRmsDbfs(gateSamples, gateSamples.size) < -45.0f) {
+                      onSilenceOrMiss()
+                      return
+                  }
+                  if (!yamnet.isMusicPlaying(gateSamples)) {
+                      onSilenceOrMiss()
+                      return
+                  }
+
+                  // Tier 1: Actively nudge AMM's offline Now Playing DB with your token and wait 6s
+                  if (AmmTrigger.triggerOfflineRecognition(this)) {
+                      delay(6_000L)
+                      if (NowPlayingStore.hasRecentOfflineMatch(this, 15_000L)) {
+                          consecutiveMisses = 0
+                          scheduleNextWake(90_000L)
+                          return
+                      }
+                  }
+
+                  // Tier 2: Offline DB missed -> Fall back to AudD online recognition
+                  val clip = capturePcm(sampleRate, durationSec = 6) ?: run {
+                      onSilenceOrMiss()
+                      return
+                  }
+                  val match = AudDRecognizer.recognize(clip, NowPlayingStore.getApiToken(this))
+                  if (match != null) {
+                      consecutiveMisses = 0
+                      NowPlayingStore.update(this, match.title, match.artist, source = "online")
+                      notifySurfaces(this)
+                      scheduleNextWake(90_000L)
+                  } else {
+                      onSilenceOrMiss()
+                  }
+              }
+
+              @RequiresPermission(Manifest.permission.RECORD_AUDIO)
+              private fun capturePcm(sampleRate: Int, durationSec: Int): ShortArray? {
+                  val totalSamples = sampleRate * durationSec
+                  val minBuf = AudioRecord.getMinBufferSize(
+                      sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
+                  )
+                  val recorder = AudioRecord(
+                      MediaRecorder.AudioSource.UNPROCESSED,
+                      sampleRate,
+                      AudioFormat.CHANNEL_IN_MONO,
+                      AudioFormat.ENCODING_PCM_16BIT,
+                      maxOf(minBuf, 4096)
+                  )
+                  if (recorder.state != AudioRecord.STATE_INITIALIZED) return null
+
+                  val buffer = ShortArray(totalSamples)
+                  return try {
+                      recorder.startRecording()
+                      var offset = 0
+                      while (offset < totalSamples) {
+                          val read = recorder.read(buffer, offset, totalSamples - offset)
+                          if (read <= 0) break
+                          offset += read
+                      }
+                      buffer
+                  } finally {
+                      runCatching { recorder.stop() }
+                      recorder.release()
+                  }
+              }
+
+              private fun onSilenceOrMiss() {
+                  consecutiveMisses = (consecutiveMisses + 1).coerceAtMost(4)
+                  val nextDelay = when (consecutiveMisses) {
+                      1 -> 60_000L
+                      2 -> 90_000L
+                      3 -> 120_000L
+                      else -> 180_000L
+                  }
+                  scheduleNextWake(nextDelay)
+              }
+
+              private fun scheduleNextWake(delayMs: Long) {
+                  val am = getSystemService(AlarmManager::class.java)
+                  val pi = PendingIntent.getService(
+                      this,
+                      0,
+                      Intent(this, AmbientListeningService::class.java).setAction(ACTION_POLL_TICK),
+                      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                  )
+                  am.setAndAllowWhileIdle(
+                      AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                      SystemClock.elapsedRealtime() + delayMs,
+                      pi
+                  )
+              }
+
+              private fun buildForegroundNotification(): Notification {
+                  val channelId = "s25_now_playing_channel"
+                  val nm = getSystemService(NotificationManager::class.java)
+                  if (nm.getNotificationChannel(channelId) == null) {
+                      nm.createNotificationChannel(
+                          NotificationChannel(channelId, "Now Playing", NotificationManager.IMPORTANCE_MIN)
+                      )
+                  }
+                  return NotificationCompat.Builder(this, channelId)
+                      .setSmallIcon(R.drawable.ic_pixel_music_note)
+                      .setContentTitle("Now Playing")
+                      .setContentText("Offline DB first • Online fallback active")
+                      .setOngoing(true)
+                      .setSilent(true)
+                      .build()
+              }
+
+              override fun onDestroy() {
+                  runCatching { unregisterReceiver(screenReceiver) }
+                  yamnet.close()
+                  serviceScope.cancel()
+                  workerExecutor.shutdown()
+                  super.onDestroy()
+              }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              companion object {
+                  const val ACTION_POLL_TICK = "com.s25.ambientmusic.POLL_TICK"
+                  const val ACTION_STOP = "com.s25.ambientmusic.STOP"
+                  const val ACTION_TRACK_UPDATED = "com.s25.ambientmusic.TRACK_UPDATED"
+
+                  fun notifySurfaces(context: Context) {
+                      SmartspacerTargetProvider.notifyChange(
+                          context,
+                          "${context.packageName}.smartspacer.target"
+                      )
+                      context.sendBroadcast(
+                          Intent(ACTION_TRACK_UPDATED).setPackage(context.packageName)
+                      )
+                  }
+              }
+          }
+          EOF
+
+          # 18. Smartspacer Target Provider
+          cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/smartspacer/NowPlayingTargetProvider.kt
+          package com.s25.ambientmusic.smartspacer
+
+          import android.content.ComponentName
+          import android.graphics.drawable.Icon as AndroidIcon
+          import com.kieronquinn.app.smartspacer.sdk.model.SmartspaceTarget
+          import com.kieronquinn.app.smartspacer.sdk.model.uitemplatedata.Icon
+          import com.kieronquinn.app.smartspacer.sdk.model.uitemplatedata.TapAction
+          import com.kieronquinn.app.smartspacer.sdk.model.uitemplatedata.Text
+          import com.kieronquinn.app.smartspacer.sdk.provider.SmartspacerTargetProvider
+          import com.kieronquinn.app.smartspacer.sdk.utils.TargetTemplate
+          import com.s25.ambientmusic.R
+          import com.s25.ambientmusic.core.BitChordLauncher
+          import com.s25.ambientmusic.core.NowPlayingStore
+          import com.s25.ambientmusic.ui.MainActivity
+
+          class NowPlayingTargetProvider : SmartspacerTargetProvider() {
+
+              override fun getSmartspaceTargets(smartspacerId: String): List<SmartspaceTarget> {
+                  val ctx = provideContext()
+                  val track = NowPlayingStore.current(ctx) ?: return emptyList()
+
+                  val target = TargetTemplate.Basic(
+                      id = "s25_now_playing_$smartspacerId",
+                      componentName = ComponentName(ctx, MainActivity::class.java),
+                      title = Text(track.title),
+                      subtitle = Text(track.artist),
+                      icon = Icon(
+                          icon = AndroidIcon.createWithResource(ctx, R.drawable.ic_pixel_music_note),
+                          shouldTint = true
+                      ),
+                      onClick = TapAction(
+                          intent = BitChordLauncher.createIntent(ctx, track.title, track.artist)
+                      )
+                  ).create()
+
+                  return listOf(target)
+              }
+
+              override fun getConfig(smartspacerId: String?): Config {
+                  val ctx = provideContext()
+                  return Config(
+                      label = "Now Playing",
+                      description = "Offline-first Pixel song recognition for Galaxy S25",
+                      icon = AndroidIcon.createWithResource(ctx, R.drawable.ic_pixel_music_note)
+                  )
+              }
+
+              override fun onDismiss(smartspacerId: String, targetId: String): Boolean {
+                  NowPlayingStore.clearCurrent(provideContext())
+                  return true
+              }
+          }
+          EOF
+
+          # 19. Tappable Pixel Lock Screen Footer Overlay
+          cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/ui/LockScreenOverlayService.kt
+          package com.s25.ambientmusic.ui
+
+          import android.accessibilityservice.AccessibilityService
+          import android.app.KeyguardManager
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import android.content.IntentFilter
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.graphics.Typeface
+          import android.text.TextUtils
+          import android.util.TypedValue
+          import android.view.Gravity
+          import android.view.WindowManager
+          import android.view.accessibility.AccessibilityEvent
+          import android.widget.ImageView
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import androidx.core.content.ContextCompat
+          import com.s25.ambientmusic.R
+          import com.s25.ambientmusic.core.BitChordLauncher
+          import com.s25.ambientmusic.core.NowPlayingStore
+          import com.s25.ambientmusic.service.AmbientListeningService
+
+          class LockScreenOverlayService : AccessibilityService() {
+
+              private lateinit var wm: WindowManager
+              private lateinit var km: KeyguardManager
+              private var containerView: LinearLayout? = null
+              private var labelView: TextView? = null
+
+              private val sysReceiver = object : BroadcastReceiver() {
+                  override fun onReceive(context: Context, intent: Intent) {
+                      when (intent.action) {
+                          Intent.ACTION_USER_PRESENT, Intent.ACTION_SCREEN_OFF -> removeOverlay()
+                          Intent.ACTION_SCREEN_ON -> refreshOverlay()
+                      }
+                  }
+              }
+
+              private val trackReceiver = object : BroadcastReceiver() {
+                  override fun onReceive(context: Context, intent: Intent) {
+                      refreshOverlay()
+                  }
+              }
+
+              override fun onServiceConnected() {
+                  wm = getSystemService(WindowManager::class.java)
+                  km = getSystemService(KeyguardManager::class.java)
+
+                  val sysFilter = IntentFilter().apply {
+                      addAction(Intent.ACTION_SCREEN_ON)
+                      addAction(Intent.ACTION_SCREEN_OFF)
+                      addAction(Intent.ACTION_USER_PRESENT)
+                  }
+                  ContextCompat.registerReceiver(this, sysReceiver, sysFilter, ContextCompat.RECEIVER_EXPORTED)
+                  ContextCompat.registerReceiver(
+                      this,
+                      trackReceiver,
+                      IntentFilter(AmbientListeningService.ACTION_TRACK_UPDATED),
+                      ContextCompat.RECEIVER_NOT_EXPORTED
+                  )
+              }
+
+              private fun refreshOverlay() {
+                  if (!km.isKeyguardLocked) {
+                      removeOverlay()
+                      return
+                  }
+                  val track = NowPlayingStore.current(this) ?: run {
+                      removeOverlay()
+                      return
+                  }
+
+                  val displayText = "${track.title} by ${track.artist}"
+
+                  if (containerView == null) {
+                      val density = resources.displayMetrics.density
+                      val noteSize = (16 * density).toInt()
+                      val gap = (8 * density).toInt()
+
+                      val noteIcon = ImageView(this).apply {
+                          setImageResource(R.drawable.ic_pixel_music_note)
+                          setColorFilter(Color.WHITE)
+                          layoutParams = LinearLayout.LayoutParams(noteSize, noteSize).apply {
+                              marginEnd = gap
+                          }
+                      }
+
+                      val tv = TextView(this).apply {
+                          setTextColor(Color.WHITE)
+                          setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                          typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                          setShadowLayer(4f * density, 0f, 1f * density, 0xCC000000.toInt())
+                          maxLines = 1
+                          ellipsize = TextUtils.TruncateAt.END
+                          maxWidth = (resources.displayMetrics.widthPixels * 0.78f).toInt()
+                      }
+                      labelView = tv
+
+                      val row = LinearLayout(this).apply {
+                          orientation = LinearLayout.HORIZONTAL
+                          gravity = Gravity.CENTER_VERTICAL
+                          isClickable = true
+                          setPadding((16 * density).toInt(), (10 * density).toInt(), (16 * density).toInt(), (10 * density).toInt())
+                          addView(noteIcon)
+                          addView(tv)
+                          setOnClickListener {
+                              val currentTrack = NowPlayingStore.current(this@LockScreenOverlayService) ?: return@setOnClickListener
+                              runCatching {
+                                  startActivity(
+                                      BitChordLauncher.createIntent(
+                                          this@LockScreenOverlayService,
+                                          currentTrack.title,
+                                          currentTrack.artist
+                                      )
+                                  )
+                              }
+                          }
+                      }
+                      containerView = row
+
+                      val params = WindowManager.LayoutParams(
+                          WindowManager.LayoutParams.WRAP_CONTENT,
+                          WindowManager.LayoutParams.WRAP_CONTENT,
+                          WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                              WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED,
+                          PixelFormat.TRANSLUCENT
+                      ).apply {
+                          gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                          y = (52 * density).toInt()
+                      }
+                      runCatching { wm.addView(row, params) }
+                  }
+                  labelView?.text = displayText
+              }
+
+              private fun removeOverlay() {
+                  containerView?.let { runCatching { wm.removeView(it) } }
+                  containerView = null
+                  labelView = null
+              }
+
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) = Unit
+              override fun onInterrupt() = removeOverlay()
+
+              override fun onDestroy() {
+                  runCatching { unregisterReceiver(sysReceiver) }
+                  runCatching { unregisterReceiver(trackReceiver) }
+                  removeOverlay()
+                  super.onDestroy()
+              }
+          }
+          EOF
+
+          # 20. MainActivity.kt (Includes pre-filled AMM External Access Token + History)
+          cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/ui/MainActivity.kt
+          package com.s25.ambientmusic.ui
+
+          import android.Manifest
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import android.content.IntentFilter
+          import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.ImageView
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.app.ActivityCompat
+          import androidx.core.content.ContextCompat
+          import com.s25.ambientmusic.R
+          import com.s25.ambientmusic.core.BitChordLauncher
+          import com.s25.ambientmusic.core.NowPlayingStore
+          import com.s25.ambientmusic.core.ShizukuOptimizer
+          import com.s25.ambientmusic.service.AmbientListeningService
+          import rikka.shizuku.Shizuku
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          class MainActivity : AppCompatActivity() {
+
+              private lateinit var historyContainer: LinearLayout
+              private val timeFormat = SimpleDateFormat("MMM d, h:mm a", Locale.getDefault())
+
+              private val trackReceiver = object : BroadcastReceiver() {
+                  override fun onReceive(context: Context, intent: Intent) {
+                      renderHistory()
+                  }
+              }
+
+              private val shizukuPermListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
+                  if (requestCode == ShizukuOptimizer.REQ_CODE && grantResult == PackageManager.PERMISSION_GRANTED) {
+                      val ok = ShizukuOptimizer.applyOneUiOptimizations(this)
+                      Toast.makeText(
+                          this,
+                          if (ok) "Shizuku S25 Freecess & AppOps optimizations applied!" else "Shizuku command failed",
+                          Toast.LENGTH_LONG
+                      ).show()
+                  }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  Shizuku.addRequestPermissionResultListener(shizukuPermListener)
+                  ContextCompat.registerReceiver(
+                      this,
+                      trackReceiver,
+                      IntentFilter(AmbientListeningService.ACTION_TRACK_UPDATED),
+                      ContextCompat.RECEIVER_NOT_EXPORTED
+                  )
+
+                  val dp = { v: Int -> (v * resources.displayMetrics.density).toInt() }
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(20), dp(48), dp(20), dp(32))
+                  }
+
+                  val title = TextView(this).apply {
+                      text = "Now Playing S25"
+                      textSize = 24f
+                      typeface = Typeface.DEFAULT_BOLD
+                  }
+                  val subtitle = TextView(this).apply {
+                      text = "Offline AMM DB first • Online AudD fallback • cpu0–cpu5 • BitChord"
+                      textSize = 13f
+                      setPadding(0, dp(4), 0, dp(16))
+                  }
+
+                  val ammTokenInput = EditText(this).apply {
+                      hint = "AMM External Access Token"
+                      setText(NowPlayingStore.getAmmToken(this@MainActivity))
+                  }
+
+                  val auddTokenInput = EditText(this).apply {
+                      hint = "AudD API Token (defaults to 'test')"
+                      setText(NowPlayingStore.getApiToken(this@MainActivity))
+                  }
+
+                  val btnSaveTokens = Button(this).apply {
+                      text = "Save AMM & AudD Tokens"
+                      setOnClickListener {
+                          NowPlayingStore.setAmmToken(this@MainActivity, ammTokenInput.text.toString())
+                          NowPlayingStore.setApiToken(this@MainActivity, auddTokenInput.text.toString())
+                          Toast.makeText(this@MainActivity, "Tokens saved", Toast.LENGTH_SHORT).show()
+                      }
+                  }
+
+                  val btnPerms = Button(this).apply {
+                      text = "1. Grant Mic & Notification Permissions"
+                      setOnClickListener {
+                          ActivityCompat.requestPermissions(
+                              this@MainActivity,
+                              arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS),
+                              1001
+                          )
+                      }
+                  }
+
+                  val btnAmmBridge = Button(this).apply {
+                      text = "2. Link Offline Now Playing DB (Notification Access)"
+                      setOnClickListener {
+                          startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                      }
+                  }
+
+                  val btnShizuku = Button(this).apply {
+                      text = "3. Apply Shizuku S25 Optimizations (Optional)"
+                      setOnClickListener {
+                          if (!ShizukuOptimizer.isAvailable()) {
+                              Toast.makeText(this@MainActivity, "Shizuku is not running — app still works without it", Toast.LENGTH_LONG).show()
+                              return@setOnClickListener
+                          }
+                          if (!ShizukuOptimizer.hasPermission()) {
+                              ShizukuOptimizer.requestPermission()
+                          } else {
+                              val ok = ShizukuOptimizer.applyOneUiOptimizations(this@MainActivity)
+                              Toast.makeText(
+                                  this@MainActivity,
+                                  if (ok) "Shizuku S25 optimizations applied!" else "Shizuku command failed",
+                                  Toast.LENGTH_LONG
+                              ).show()
+                          }
+                      }
+                  }
+
+                  val btnStart = Button(this).apply {
+                      text = "4. Start Hybrid Listener (cpu0–cpu5)"
+                      setOnClickListener {
+                          if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO)
+                              != PackageManager.PERMISSION_GRANTED
+                          ) {
+                              Toast.makeText(this@MainActivity, "Grant Microphone permission first", Toast.LENGTH_SHORT).show()
+                              return@setOnClickListener
+                          }
+                          ContextCompat.startForegroundService(
+                              this@MainActivity,
+                              Intent(this@MainActivity, AmbientListeningService::class.java)
+                          )
+                          Toast.makeText(this@MainActivity, "Hybrid listening active", Toast.LENGTH_SHORT).show()
+                      }
+                  }
+
+                  val btnStop = Button(this).apply {
+                      text = "Stop Hybrid Listener"
+                      setOnClickListener {
+                          startService(
+                              Intent(this@MainActivity, AmbientListeningService::class.java)
+                                  .setAction(AmbientListeningService.ACTION_STOP)
+                          )
+                          Toast.makeText(this@MainActivity, "Stopped", Toast.LENGTH_SHORT).show()
+                      }
+                  }
+
+                  val btnLockOverlay = Button(this).apply {
+                      text = "5. Enable Pixel Lock Screen Footer (Accessibility)"
+                      setOnClickListener {
+                          startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                      }
+                  }
+
+                  val btnTest = Button(this).apply {
+                      text = "Test Pixel UI + History (Tap opens BitChord)"
+                      setOnClickListener {
+                          NowPlayingStore.update(this@MainActivity, "No Surprises", "Radiohead", source = "offline_db")
+                          AmbientListeningService.notifySurfaces(this@MainActivity)
+                          renderHistory()
+                          Toast.makeText(
+                              this@MainActivity,
+                              "Added to History, Lock Screen & Smartspacer!",
+                              Toast.LENGTH_SHORT
+                          ).show()
+                      }
+                  }
+
+                  val historyHeaderRow = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      setPadding(0, dp(24), 0, dp(8))
+                  }
+                  val historyTitle = TextView(this).apply {
+                      text = "Now Playing History"
+                      textSize = 18f
+                      typeface = Typeface.DEFAULT_BOLD
+                      layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                  }
+                  val btnClearHistory = Button(this).apply {
+                      text = "Clear"
+                      setOnClickListener {
+                          NowPlayingStore.clearHistory(this@MainActivity)
+                          renderHistory()
+                      }
+                  }
+                  historyHeaderRow.addView(historyTitle)
+                  historyHeaderRow.addView(btnClearHistory)
+
+                  historyContainer = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                  }
+
+                  listOf(
+                      title, subtitle, ammTokenInput, auddTokenInput, btnSaveTokens,
+                      btnPerms, btnAmmBridge, btnShizuku, btnStart, btnStop,
+                      btnLockOverlay, btnTest, historyHeaderRow, historyContainer
+                  ).forEach { root.addView(it) }
+
+                  setContentView(ScrollView(this).apply { addView(root) })
+                  renderHistory()
+              }
+
+              private fun renderHistory() {
+                  val dp = { v: Int -> (v * resources.displayMetrics.density).toInt() }
+                  historyContainer.removeAllViews()
+                  val items = NowPlayingStore.getHistory(this)
+
+                  if (items.isEmpty()) {
+                      historyContainer.addView(TextView(this).apply {
+                          text = "No songs recognized yet. Tap a song here anytime to open it in BitChord."
+                          textSize = 13f
+                          setTextColor(0xFF9E9E9E.toInt())
+                          setPadding(0, dp(8), 0, dp(8))
+                      })
+                      return
+                  }
+
+                  for (track in items) {
+                      val card = LinearLayout(this).apply {
+                          orientation = LinearLayout.HORIZONTAL
+                          gravity = Gravity.CENTER_VERTICAL
+                          setPadding(dp(14), dp(12), dp(14), dp(12))
+                          background = GradientDrawable().apply {
+                              setColor(0xFF1E1E1E.toInt())
+                              cornerRadius = dp(12).toFloat()
+                          }
+                          layoutParams = LinearLayout.LayoutParams(
+                              LinearLayout.LayoutParams.MATCH_PARENT,
+                              LinearLayout.LayoutParams.WRAP_CONTENT
+                          ).apply {
+                              bottomMargin = dp(8)
+                          }
+                          setOnClickListener {
+                              runCatching {
+                                  startActivity(BitChordLauncher.createIntent(this@MainActivity, track.title, track.artist))
+                              }
+                          }
+                      }
+
+                      val icon = ImageView(this).apply {
+                          setImageResource(R.drawable.ic_pixel_music_note)
+                          setColorFilter(Color.WHITE)
+                          layoutParams = LinearLayout.LayoutParams(dp(20), dp(20)).apply {
+                              marginEnd = dp(12)
+                          }
+                      }
+
+                      val textCol = LinearLayout(this).apply {
+                          orientation = LinearLayout.VERTICAL
+                          layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                      }
+                      val tvTitle = TextView(this).apply {
+                          text = track.title
+                          textSize = 15f
+                          typeface = Typeface.DEFAULT_BOLD
+                          setTextColor(Color.WHITE)
+                      }
+                      val badge = if (track.source == "offline_db") "Offline DB" else "Online"
+                      val tvMeta = TextView(this).apply {
+                          text = "${track.artist}  •  ${timeFormat.format(Date(track.timestamp))}  •  $badge"
+                          textSize = 12f
+                          setTextColor(0xFFB0B0B0.toInt())
+                      }
+
+                      textCol.addView(tvTitle)
+                      textCol.addView(tvMeta)
+                      card.addView(icon)
+                      card.addView(textCol)
+                      historyContainer.addView(card)
+                  }
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  renderHistory()
+              }
+
+              override fun onDestroy() {
+                  runCatching { unregisterReceiver(trackReceiver) }
+                  Shizuku.removeRequestPermissionResultListener(shizukuPermListener)
+                  super.onDestroy()
+              }
+          }
+          EOF
+
+      - name: Build Shrunk Debug APK
+        run: gradle assembleDebug --no-daemon
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NowPlaying-S25-AMM-Token-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 14
