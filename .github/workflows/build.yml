@@ -1,4 +1,4 @@
-name: Build S25 Ambient Music (Hybrid + AMM Token)
+name: Build S25 Ambient Music (Full)
 
 on:
   push:
@@ -29,7 +29,7 @@ jobs:
         with:
           gradle-version: 8.11.1
 
-      - name: Scaffold Hybrid S25 Ambient Music Project
+      - name: Scaffold S25 Ambient Music Project
         run: |
           mkdir -p app/src/main/cpp \
                    app/src/main/assets \
@@ -77,21 +77,7 @@ jobs:
           }
           EOF
 
-          # 3. ProGuard / R8 rules
-          cat << 'EOF' > app/proguard-rules.pro
-          -keep class com.s25.ambientmusic.core.NativeAudioUtils { *; }
-          -keep class com.s25.ambientmusic.smartspacer.** { *; }
-          -keep class com.s25.ambientmusic.service.** { *; }
-          -keep class com.s25.ambientmusic.ui.** { *; }
-          -keep class org.tensorflow.lite.** { *; }
-          -keep class com.kieronquinn.app.smartspacer.sdk.** { *; }
-          -keep class rikka.shizuku.** { *; }
-          -dontwarn okhttp3.**
-          -dontwarn okio.**
-          -dontwarn javax.annotation.**
-          EOF
-
-          # 4. App Gradle build file (R8 shrunk, 16KB aligned, arm64-v8a only)
+          # 3. App Gradle build file (16KB aligned, arm64-v8a only, Smartspacer 1.1)
           cat << 'EOF' > app/build.gradle.kts
           plugins {
               id("com.android.application")
@@ -108,7 +94,7 @@ jobs:
                   minSdk = 34
                   targetSdk = 35
                   versionCode = 6
-                  versionName = "1.5-s25-amm-token"
+                  versionName = "1.5-s25-movable"
 
                   ndk {
                       abiFilters += "arm64-v8a"
@@ -117,17 +103,6 @@ jobs:
                       cmake {
                           cppFlags += "-O3 -std=c++17"
                       }
-                  }
-              }
-
-              buildTypes {
-                  debug {
-                      isMinifyEnabled = true
-                      isShrinkResources = true
-                      proguardFiles(
-                          getDefaultProguardFile("proguard-android-optimize.txt"),
-                          "proguard-rules.pro"
-                      )
                   }
               }
 
@@ -174,7 +149,7 @@ jobs:
           }
           EOF
 
-          # 5. Native CMake & SM8750 Core Pinning (cpu0..cpu5) + C++ RMS Gate
+          # 4. Native CMake & SM8750 Core Pinning (cpu0..cpu5) + C++ RMS Gate
           cat << 'EOF' > app/src/main/cpp/CMakeLists.txt
           cmake_minimum_required(VERSION 3.22.1)
           project("s25affinity")
@@ -216,7 +191,7 @@ jobs:
           }
           EOF
 
-          # 6. Pixel Now Playing Exact Music Note Vector Icon
+          # 5. Pixel Now Playing Exact Music Note Vector Icon
           cat << 'EOF' > app/src/main/res/drawable/ic_pixel_music_note.xml
           <vector xmlns:android="http://schemas.android.com/apk/res/android"
               android:width="18dp"
@@ -229,7 +204,7 @@ jobs:
           </vector>
           EOF
 
-          # 7. Accessibility config for Pixel Lock Screen overlay
+          # 6. Accessibility config for Pixel Lock Screen overlay
           cat << 'EOF' > app/src/main/res/xml/lockscreen_pill_config.xml
           <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
               android:accessibilityEventTypes="typeWindowStateChanged"
@@ -238,7 +213,7 @@ jobs:
               android:notificationTimeout="500" />
           EOF
 
-          # 8. AndroidManifest.xml
+          # 7. AndroidManifest.xml
           cat << 'EOF' > app/src/main/AndroidManifest.xml
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
@@ -319,7 +294,7 @@ jobs:
           </manifest>
           EOF
 
-          # 9. NativeAudioUtils.kt
+          # 8. NativeAudioUtils.kt
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/core/NativeAudioUtils.kt
           package com.s25.ambientmusic.core
 
@@ -332,7 +307,7 @@ jobs:
           }
           EOF
 
-          # 10. ShizukuOptimizer.kt
+          # 9. ShizukuOptimizer.kt
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/core/ShizukuOptimizer.kt
           package com.s25.ambientmusic.core
 
@@ -383,7 +358,7 @@ jobs:
           }
           EOF
 
-          # 11. AmmTrigger.kt (Passes your AMM External Access Token)
+          # 10. AmmTrigger.kt
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/core/AmmTrigger.kt
           package com.s25.ambientmusic.core
 
@@ -403,23 +378,14 @@ jobs:
 
               fun triggerOfflineRecognition(context: Context): Boolean {
                   if (!isAmmInstalled(context)) return false
-                  val token = NowPlayingStore.getAmmToken(context)
-
                   runCatching {
-                      val intent = Intent(AMM_ACTION_RECOGNIZE).apply {
-                          setPackage(AMM_PKG)
-                          if (token.isNotEmpty()) {
-                              putExtra("token", token)
-                              putExtra("EXTRA_TOKEN", token)
-                          }
-                      }
-                      context.sendBroadcast(intent)
+                      context.sendBroadcast(
+                          Intent(AMM_ACTION_RECOGNIZE).setPackage(AMM_PKG)
+                      )
                   }
-
                   if (ShizukuOptimizer.hasPermission()) {
-                      val tokenArg = if (token.isNotEmpty()) " --es token \"$token\"" else ""
                       ShizukuOptimizer.runShellCommand(
-                          "am broadcast -a $AMM_ACTION_RECOGNIZE -p $AMM_PKG$tokenArg"
+                          "am broadcast -a $AMM_ACTION_RECOGNIZE -p $AMM_PKG"
                       )
                   }
                   return true
@@ -427,7 +393,7 @@ jobs:
           }
           EOF
 
-          # 12. BitChordLauncher.kt
+          # 11. BitChordLauncher.kt
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/core/BitChordLauncher.kt
           package com.s25.ambientmusic.core
 
@@ -457,7 +423,7 @@ jobs:
           }
           EOF
 
-          # 13. NowPlayingStore.kt (Pre-configured with your AMM External Access Token)
+          # 12. NowPlayingStore.kt (Track state, 200-song History, + Lock Screen X/Y position)
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/core/NowPlayingStore.kt
           package com.s25.ambientmusic.core
 
@@ -468,7 +434,8 @@ jobs:
           object NowPlayingStore {
               private const val PREFS = "now_playing_state"
               private const val KEY_HISTORY = "history_json"
-              private const val DEFAULT_AMM_TOKEN = "O6pFdc1HqBcmd-EhXWt0rA"
+              private const val KEY_LOCK_X_DP = "lock_x_dp"
+              private const val KEY_LOCK_Y_DP = "lock_y_dp"
               private const val EXPIRY_MS = 180_000L
               private const val MAX_HISTORY = 200
               private const val DEDUP_WINDOW_MS = 300_000L
@@ -477,8 +444,7 @@ jobs:
 
               fun update(context: Context, title: String, artist: String, source: String) {
                   val now = System.currentTimeMillis()
-                  val sp = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                  sp.edit()
+                  context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                       .putString("title", title)
                       .putString("artist", artist)
                       .putString("source", source)
@@ -511,6 +477,21 @@ jobs:
                   val source = sp.getString("source", "")
                   val ts = sp.getLong("ts", 0L)
                   return source == "offline_db" && (System.currentTimeMillis() - ts) < windowMs
+              }
+
+              fun getLockOffsetXDp(context: Context): Int {
+                  return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getInt(KEY_LOCK_X_DP, 0)
+              }
+
+              fun getLockOffsetYDp(context: Context): Int {
+                  return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getInt(KEY_LOCK_Y_DP, 52)
+              }
+
+              fun setLockOffsetDp(context: Context, xDp: Int, yDp: Int) {
+                  context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                      .putInt(KEY_LOCK_X_DP, xDp)
+                      .putInt(KEY_LOCK_Y_DP, yDp.coerceAtLeast(0))
+                      .apply()
               }
 
               fun getHistory(context: Context): List<Track> {
@@ -566,17 +547,6 @@ jobs:
                       .apply()
               }
 
-              fun getAmmToken(context: Context): String {
-                  return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                      .getString("amm_token", DEFAULT_AMM_TOKEN)?.trim() ?: DEFAULT_AMM_TOKEN
-              }
-
-              fun setAmmToken(context: Context, token: String) {
-                  context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-                      .putString("amm_token", token.trim())
-                      .apply()
-              }
-
               fun getApiToken(context: Context): String {
                   return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                       .getString("audd_token", "test")?.ifBlank { "test" } ?: "test"
@@ -590,7 +560,7 @@ jobs:
           }
           EOF
 
-          # 14. AmmBridgeListener.kt
+          # 13. AmmBridgeListener.kt (Captures AMM offline DB matches + auto-clears on removal)
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/service/AmmBridgeListener.kt
           package com.s25.ambientmusic.service
 
@@ -637,10 +607,19 @@ jobs:
                       AmbientListeningService.notifySurfaces(this)
                   }
               }
+
+              override fun onNotificationRemoved(sbn: StatusBarNotification?) {
+                  val pkg = sbn?.packageName ?: return
+                  if (pkg !in NOW_PLAYING_PACKAGES) return
+                  if (NowPlayingStore.current(this)?.source == "offline_db") {
+                      NowPlayingStore.clearCurrent(this)
+                      AmbientListeningService.notifySurfaces(this)
+                  }
+              }
           }
           EOF
 
-          # 15. MusicGateYamnet.kt
+          # 14. MusicGateYamnet.kt
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/core/MusicGateYamnet.kt
           package com.s25.ambientmusic.core
 
@@ -686,7 +665,7 @@ jobs:
           }
           EOF
 
-          # 16. AudDRecognizer.kt
+          # 15. AudDRecognizer.kt
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/core/AudDRecognizer.kt
           package com.s25.ambientmusic.core
 
@@ -761,7 +740,7 @@ jobs:
           }
           EOF
 
-          # 17. AmbientListeningService.kt
+          # 16. AmbientListeningService.kt (Auto-clears active song on silence)
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/service/AmbientListeningService.kt
           package com.s25.ambientmusic.service
 
@@ -888,7 +867,7 @@ jobs:
                       return
                   }
 
-                  // Tier 1: Actively nudge AMM's offline Now Playing DB with your token and wait 6s
+                  // Tier 1: Actively nudge AMM's offline Now Playing DB first and wait 6s
                   if (AmmTrigger.triggerOfflineRecognition(this)) {
                       delay(6_000L)
                       if (NowPlayingStore.hasRecentOfflineMatch(this, 15_000L)) {
@@ -946,6 +925,10 @@ jobs:
               }
 
               private fun onSilenceOrMiss() {
+                  if (NowPlayingStore.current(this) != null) {
+                      NowPlayingStore.clearCurrent(this)
+                      notifySurfaces(this)
+                  }
                   consecutiveMisses = (consecutiveMisses + 1).coerceAtMost(4)
                   val nextDelay = when (consecutiveMisses) {
                       1 -> 60_000L
@@ -1016,7 +999,7 @@ jobs:
           }
           EOF
 
-          # 18. Smartspacer Target Provider
+          # 17. Smartspacer Target Provider
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/smartspacer/NowPlayingTargetProvider.kt
           package com.s25.ambientmusic.smartspacer
 
@@ -1072,11 +1055,12 @@ jobs:
           }
           EOF
 
-          # 19. Tappable Pixel Lock Screen Footer Overlay
+          # 18. Movable & Tappable Pixel Lock Screen Footer Overlay
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/ui/LockScreenOverlayService.kt
           package com.s25.ambientmusic.ui
 
           import android.accessibilityservice.AccessibilityService
+          import android.annotation.SuppressLint
           import android.app.KeyguardManager
           import android.content.BroadcastReceiver
           import android.content.Context
@@ -1088,6 +1072,8 @@ jobs:
           import android.text.TextUtils
           import android.util.TypedValue
           import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.ViewConfiguration
           import android.view.WindowManager
           import android.view.accessibility.AccessibilityEvent
           import android.widget.ImageView
@@ -1098,6 +1084,7 @@ jobs:
           import com.s25.ambientmusic.core.BitChordLauncher
           import com.s25.ambientmusic.core.NowPlayingStore
           import com.s25.ambientmusic.service.AmbientListeningService
+          import kotlin.math.abs
 
           class LockScreenOverlayService : AccessibilityService() {
 
@@ -1105,6 +1092,7 @@ jobs:
               private lateinit var km: KeyguardManager
               private var containerView: LinearLayout? = null
               private var labelView: TextView? = null
+              private var overlayParams: WindowManager.LayoutParams? = null
 
               private val sysReceiver = object : BroadcastReceiver() {
                   override fun onReceive(context: Context, intent: Intent) {
@@ -1139,6 +1127,7 @@ jobs:
                   )
               }
 
+              @SuppressLint("ClickableViewAccessibility")
               private fun refreshOverlay() {
                   if (!km.isKeyguardLocked) {
                       removeOverlay()
@@ -1149,12 +1138,13 @@ jobs:
                       return
                   }
 
+                  val density = resources.displayMetrics.density
                   val displayText = "${track.title} by ${track.artist}"
 
                   if (containerView == null) {
-                      val density = resources.displayMetrics.density
                       val noteSize = (16 * density).toInt()
                       val gap = (8 * density).toInt()
+                      val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
 
                       val noteIcon = ImageView(this).apply {
                           setImageResource(R.drawable.ic_pixel_music_note)
@@ -1175,28 +1165,6 @@ jobs:
                       }
                       labelView = tv
 
-                      val row = LinearLayout(this).apply {
-                          orientation = LinearLayout.HORIZONTAL
-                          gravity = Gravity.CENTER_VERTICAL
-                          isClickable = true
-                          setPadding((16 * density).toInt(), (10 * density).toInt(), (16 * density).toInt(), (10 * density).toInt())
-                          addView(noteIcon)
-                          addView(tv)
-                          setOnClickListener {
-                              val currentTrack = NowPlayingStore.current(this@LockScreenOverlayService) ?: return@setOnClickListener
-                              runCatching {
-                                  startActivity(
-                                      BitChordLauncher.createIntent(
-                                          this@LockScreenOverlayService,
-                                          currentTrack.title,
-                                          currentTrack.artist
-                                      )
-                                  )
-                              }
-                          }
-                      }
-                      containerView = row
-
                       val params = WindowManager.LayoutParams(
                           WindowManager.LayoutParams.WRAP_CONTENT,
                           WindowManager.LayoutParams.WRAP_CONTENT,
@@ -1206,9 +1174,82 @@ jobs:
                           PixelFormat.TRANSLUCENT
                       ).apply {
                           gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-                          y = (52 * density).toInt()
+                          x = (NowPlayingStore.getLockOffsetXDp(this@LockScreenOverlayService) * density).toInt()
+                          y = (NowPlayingStore.getLockOffsetYDp(this@LockScreenOverlayService) * density).toInt()
                       }
+                      overlayParams = params
+
+                      var startX = 0
+                      var startY = 0
+                      var startTouchX = 0f
+                      var startTouchY = 0f
+                      var isDragging = false
+
+                      val row = LinearLayout(this).apply {
+                          orientation = LinearLayout.HORIZONTAL
+                          gravity = Gravity.CENTER_VERTICAL
+                          setPadding((16 * density).toInt(), (10 * density).toInt(), (16 * density).toInt(), (10 * density).toInt())
+                          addView(noteIcon)
+                          addView(tv)
+
+                          setOnTouchListener { v, event ->
+                              when (event.actionMasked) {
+                                  MotionEvent.ACTION_DOWN -> {
+                                      startX = params.x
+                                      startY = params.y
+                                      startTouchX = event.rawX
+                                      startTouchY = event.rawY
+                                      isDragging = false
+                                      true
+                                  }
+                                  MotionEvent.ACTION_MOVE -> {
+                                      val dx = (event.rawX - startTouchX).toInt()
+                                      val dy = (startTouchY - event.rawY).toInt()
+                                      if (abs(dx) > touchSlop || abs(dy) > touchSlop) {
+                                          isDragging = true
+                                      }
+                                      if (isDragging) {
+                                          params.x = startX + dx
+                                          params.y = (startY + dy).coerceAtLeast(0)
+                                          runCatching { wm.updateViewLayout(v, params) }
+                                      }
+                                      true
+                                  }
+                                  MotionEvent.ACTION_UP -> {
+                                      if (isDragging) {
+                                          NowPlayingStore.setLockOffsetDp(
+                                              this@LockScreenOverlayService,
+                                              (params.x / density).toInt(),
+                                              (params.y / density).toInt()
+                                          )
+                                      } else {
+                                          val currentTrack = NowPlayingStore.current(this@LockScreenOverlayService)
+                                          if (currentTrack != null) {
+                                              runCatching {
+                                                  startActivity(
+                                                      BitChordLauncher.createIntent(
+                                                          this@LockScreenOverlayService,
+                                                          currentTrack.title,
+                                                          currentTrack.artist
+                                                      )
+                                                  )
+                                              }
+                                          }
+                                      }
+                                      true
+                                  }
+                                  else -> false
+                              }
+                          }
+                      }
+                      containerView = row
                       runCatching { wm.addView(row, params) }
+                  } else {
+                      overlayParams?.let { params ->
+                          params.x = (NowPlayingStore.getLockOffsetXDp(this) * density).toInt()
+                          params.y = (NowPlayingStore.getLockOffsetYDp(this) * density).toInt()
+                          containerView?.let { runCatching { wm.updateViewLayout(it, params) } }
+                      }
                   }
                   labelView?.text = displayText
               }
@@ -1217,6 +1258,7 @@ jobs:
                   containerView?.let { runCatching { wm.removeView(it) } }
                   containerView = null
                   labelView = null
+                  overlayParams = null
               }
 
               override fun onAccessibilityEvent(event: AccessibilityEvent?) = Unit
@@ -1231,7 +1273,7 @@ jobs:
           }
           EOF
 
-          # 20. MainActivity.kt (Includes pre-filled AMM External Access Token + History)
+          # 19. MainActivity.kt (Controls + Lock Screen Position Sliders + History)
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/ui/MainActivity.kt
           package com.s25.ambientmusic.ui
 
@@ -1252,6 +1294,7 @@ jobs:
           import android.widget.ImageView
           import android.widget.LinearLayout
           import android.widget.ScrollView
+          import android.widget.SeekBar
           import android.widget.TextView
           import android.widget.Toast
           import androidx.appcompat.app.AppCompatActivity
@@ -1317,22 +1360,16 @@ jobs:
                       setPadding(0, dp(4), 0, dp(16))
                   }
 
-                  val ammTokenInput = EditText(this).apply {
-                      hint = "AMM External Access Token"
-                      setText(NowPlayingStore.getAmmToken(this@MainActivity))
-                  }
-
-                  val auddTokenInput = EditText(this).apply {
+                  val tokenInput = EditText(this).apply {
                       hint = "AudD API Token (defaults to 'test')"
                       setText(NowPlayingStore.getApiToken(this@MainActivity))
                   }
 
-                  val btnSaveTokens = Button(this).apply {
-                      text = "Save AMM & AudD Tokens"
+                  val btnSaveToken = Button(this).apply {
+                      text = "Save AudD Token"
                       setOnClickListener {
-                          NowPlayingStore.setAmmToken(this@MainActivity, ammTokenInput.text.toString())
-                          NowPlayingStore.setApiToken(this@MainActivity, auddTokenInput.text.toString())
-                          Toast.makeText(this@MainActivity, "Tokens saved", Toast.LENGTH_SHORT).show()
+                          NowPlayingStore.setApiToken(this@MainActivity, tokenInput.text.toString())
+                          Toast.makeText(this@MainActivity, "Token saved", Toast.LENGTH_SHORT).show()
                       }
                   }
 
@@ -1417,12 +1454,79 @@ jobs:
                           renderHistory()
                           Toast.makeText(
                               this@MainActivity,
-                              "Added to History, Lock Screen & Smartspacer!",
+                              "Pushed test track! Lock screen to drag or tap it.",
                               Toast.LENGTH_SHORT
                           ).show()
                       }
                   }
 
+                  // Lock Screen Position Controls
+                  val posTitle = TextView(this).apply {
+                      text = "Lock Screen Position (or drag directly on lock screen)"
+                      textSize = 15f
+                      typeface = Typeface.DEFAULT_BOLD
+                      setPadding(0, dp(20), 0, dp(6))
+                  }
+
+                  val curY = NowPlayingStore.getLockOffsetYDp(this)
+                  val curX = NowPlayingStore.getLockOffsetXDp(this)
+
+                  val tvY = TextView(this).apply {
+                      text = "Height from bottom: ${curY} dp"
+                      textSize = 13f
+                  }
+                  val seekY = SeekBar(this).apply {
+                      max = 600
+                      progress = curY.coerceIn(0, 600)
+                      setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                          override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                              tvY.text = "Height from bottom: $p dp"
+                              if (fromUser) {
+                                  NowPlayingStore.setLockOffsetDp(this@MainActivity, NowPlayingStore.getLockOffsetXDp(this@MainActivity), p)
+                                  AmbientListeningService.notifySurfaces(this@MainActivity)
+                              }
+                          }
+                          override fun onStartTrackingTouch(sb: SeekBar?) = Unit
+                          override fun onStopTrackingTouch(sb: SeekBar?) = Unit
+                      })
+                  }
+
+                  val tvX = TextView(this).apply {
+                      text = "Horizontal offset: ${curX} dp"
+                      textSize = 13f
+                      setPadding(0, dp(8), 0, 0)
+                  }
+                  val seekX = SeekBar(this).apply {
+                      max = 300 // maps 0..300 -> -150..+150 dp
+                      progress = (curX + 150).coerceIn(0, 300)
+                      setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                          override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                              val offset = p - 150
+                              tvX.text = "Horizontal offset: $offset dp"
+                              if (fromUser) {
+                                  NowPlayingStore.setLockOffsetDp(this@MainActivity, offset, NowPlayingStore.getLockOffsetYDp(this@MainActivity))
+                                  AmbientListeningService.notifySurfaces(this@MainActivity)
+                              }
+                          }
+                          override fun onStartTrackingTouch(sb: SeekBar?) = Unit
+                          override fun onStopTrackingTouch(sb: SeekBar?) = Unit
+                      })
+                  }
+
+                  val btnResetPos = Button(this).apply {
+                      text = "Reset Lock Screen Position"
+                      setOnClickListener {
+                          NowPlayingStore.setLockOffsetDp(this@MainActivity, 0, 52)
+                          seekY.progress = 52
+                          seekX.progress = 150
+                          tvY.text = "Height from bottom: 52 dp"
+                          tvX.text = "Horizontal offset: 0 dp"
+                          AmbientListeningService.notifySurfaces(this@MainActivity)
+                          Toast.makeText(this@MainActivity, "Position reset", Toast.LENGTH_SHORT).show()
+                      }
+                  }
+
+                  // History Header Row
                   val historyHeaderRow = LinearLayout(this).apply {
                       orientation = LinearLayout.HORIZONTAL
                       gravity = Gravity.CENTER_VERTICAL
@@ -1449,9 +1553,11 @@ jobs:
                   }
 
                   listOf(
-                      title, subtitle, ammTokenInput, auddTokenInput, btnSaveTokens,
+                      title, subtitle, tokenInput, btnSaveToken,
                       btnPerms, btnAmmBridge, btnShizuku, btnStart, btnStop,
-                      btnLockOverlay, btnTest, historyHeaderRow, historyContainer
+                      btnLockOverlay, btnTest,
+                      posTitle, tvY, seekY, tvX, seekX, btnResetPos,
+                      historyHeaderRow, historyContainer
                   ).forEach { root.addView(it) }
 
                   setContentView(ScrollView(this).apply { addView(root) })
@@ -1541,12 +1647,12 @@ jobs:
           }
           EOF
 
-      - name: Build Shrunk Debug APK
+      - name: Build Debug APK
         run: gradle assembleDebug --no-daemon
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: NowPlaying-S25-AMM-Token-APK
+          name: NowPlaying-S25-Movable-APK
           path: app/build/outputs/apk/debug/app-debug.apk
           retention-days: 14
