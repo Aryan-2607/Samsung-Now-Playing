@@ -1,4 +1,4 @@
-name: Build S25 Ambient Music (All Fixed)
+name: Build S25 Ambient Music (Auto Loop + Interval Control)
 
 on:
   push:
@@ -93,8 +93,8 @@ jobs:
                   applicationId = "com.s25.ambientmusic"
                   minSdk = 34
                   targetSdk = 35
-                  versionCode = 11
-                  versionName = "2.0-s25-complete"
+                  versionCode = 12
+                  versionName = "2.1-s25-autoloop"
 
                   ndk {
                       abiFilters += "arm64-v8a"
@@ -213,7 +213,7 @@ jobs:
               android:notificationTimeout="500" />
           EOF
 
-          # 7. AndroidManifest.xml (ADDED: com.kieronquinn.app.pixelambientmusic)
+          # 7. AndroidManifest.xml
           cat << 'EOF' > app/src/main/AndroidManifest.xml
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
@@ -425,7 +425,7 @@ jobs:
           }
           EOF
 
-          # 12. NowPlayingStore.kt
+          # 12. NowPlayingStore.kt (Added Trigger Interval + 2-min Match Cooldown)
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/core/NowPlayingStore.kt
           package com.s25.ambientmusic.core
 
@@ -440,11 +440,36 @@ jobs:
               private const val KEY_LOCK_Y_DP = "lock_y_dp"
               private const val KEY_STATUS = "last_status"
               private const val KEY_LISTENING = "is_listening"
+              private const val KEY_INTERVAL_SEC = "trigger_interval_sec"
+              private const val KEY_PAUSE_UNTIL = "pause_until_ms"
               private const val EXPIRY_MS = 180_000L
+              private const val MATCH_COOLDOWN_MS = 120_000L
               private const val MAX_HISTORY = 200
               private const val DEDUP_WINDOW_MS = 300_000L
 
               data class Track(val title: String, val artist: String, val source: String, val timestamp: Long)
+
+              fun getTriggerIntervalSec(context: Context): Int {
+                  return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                      .getInt(KEY_INTERVAL_SEC, 60).coerceIn(15, 300)
+              }
+
+              fun setTriggerIntervalSec(context: Context, sec: Int) {
+                  context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                      .putInt(KEY_INTERVAL_SEC, sec.coerceIn(15, 300))
+                      .apply()
+              }
+
+              fun getPauseUntilMs(context: Context): Long {
+                  return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                      .getLong(KEY_PAUSE_UNTIL, 0L)
+              }
+
+              fun clearPauseCooldown(context: Context) {
+                  context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                      .putLong(KEY_PAUSE_UNTIL, 0L)
+                      .apply()
+              }
 
               fun setListening(context: Context, listening: Boolean) {
                   context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
@@ -475,6 +500,7 @@ jobs:
                       .putString("artist", artist)
                       .putString("source", source)
                       .putLong("ts", now)
+                      .putLong(KEY_PAUSE_UNTIL, now + MATCH_COOLDOWN_MS)
                       .putBoolean(KEY_LISTENING, false)
                       .apply()
                   appendHistory(context, Track(title, artist, source, now))
@@ -486,6 +512,7 @@ jobs:
                       .remove("artist")
                       .remove("source")
                       .remove("ts")
+                      .putLong(KEY_PAUSE_UNTIL, 0L)
                       .apply()
               }
 
@@ -497,13 +524,6 @@ jobs:
                   val artist = sp.getString("artist", "") ?: ""
                   val source = sp.getString("source", "shazam") ?: "shazam"
                   return Track(title, artist, source, ts)
-              }
-
-              fun hasRecentOfflineMatch(context: Context, windowMs: Long = 90_000L): Boolean {
-                  val sp = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                  val source = sp.getString("source", "")
-                  val ts = sp.getLong("ts", 0L)
-                  return source == "offline_db" && (System.currentTimeMillis() - ts) < windowMs
               }
 
               fun getLockOffsetXDp(context: Context): Int {
@@ -576,7 +596,7 @@ jobs:
           }
           EOF
 
-          # 13. AmmBridgeListener.kt (FIXED: Added com.kieronquinn.app.pixelambientmusic)
+          # 13. AmmBridgeListener.kt
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/service/AmmBridgeListener.kt
           package com.s25.ambientmusic.service
 
@@ -1050,19 +1070,16 @@ jobs:
           }
           EOF
 
-          # 16. AmbientListeningService.kt (FIXED: Smartspacer notifyChange by provider class)
+          # 16. AmbientListeningService.kt (Continuous foreground loop + 2m match pause + charging bypass)
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/service/AmbientListeningService.kt
           package com.s25.ambientmusic.service
 
           import android.Manifest
           import android.annotation.SuppressLint
-          import android.app.AlarmManager
           import android.app.Notification
           import android.app.NotificationChannel
           import android.app.NotificationManager
-          import android.app.PendingIntent
           import android.app.Service
-          import android.content.BroadcastReceiver
           import android.content.Context
           import android.content.Intent
           import android.content.IntentFilter
@@ -1070,12 +1087,11 @@ jobs:
           import android.media.AudioManager
           import android.media.AudioRecord
           import android.media.MediaRecorder
+          import android.os.BatteryManager
           import android.os.IBinder
           import android.os.Process
-          import android.os.SystemClock
           import androidx.annotation.RequiresPermission
           import androidx.core.app.NotificationCompat
-          import androidx.core.content.ContextCompat
           import com.kieronquinn.app.smartspacer.sdk.provider.SmartspacerTargetProvider
           import com.s25.ambientmusic.R
           import com.s25.ambientmusic.core.AmmTrigger
@@ -1085,10 +1101,12 @@ jobs:
           import com.s25.ambientmusic.core.ShazamRecognizer
           import com.s25.ambientmusic.smartspacer.NowPlayingTargetProvider
           import kotlinx.coroutines.CoroutineScope
+          import kotlinx.coroutines.Job
           import kotlinx.coroutines.SupervisorJob
           import kotlinx.coroutines.asCoroutineDispatcher
           import kotlinx.coroutines.cancel
           import kotlinx.coroutines.delay
+          import kotlinx.coroutines.isActive
           import kotlinx.coroutines.launch
           import java.util.Locale
           import java.util.concurrent.Executors
@@ -1106,28 +1124,16 @@ jobs:
 
               private lateinit var yamnet: MusicGateYamnet
               private lateinit var audioManager: AudioManager
-              private var consecutiveMisses = 0
-
-              private val screenReceiver = object : BroadcastReceiver() {
-                  override fun onReceive(context: Context, intent: Intent) {
-                      if (intent.action == Intent.ACTION_SCREEN_ON) {
-                          consecutiveMisses = 0
-                          triggerRecognitionCycle(force = false)
-                      }
-                  }
-              }
+              private var loopJob: Job? = null
+              @Volatile
+              private var manualRequested = false
 
               override fun onCreate() {
                   super.onCreate()
                   audioManager = getSystemService(AudioManager::class.java)
                   yamnet = MusicGateYamnet(this)
-                  ContextCompat.registerReceiver(
-                      this,
-                      screenReceiver,
-                      IntentFilter(Intent.ACTION_SCREEN_ON),
-                      ContextCompat.RECEIVER_EXPORTED
-                  )
                   startForeground(101, buildForegroundNotification())
+                  startAutoLoop()
               }
 
               override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -1138,34 +1144,73 @@ jobs:
                           stopSelf()
                           return START_NOT_STICKY
                       }
-                      ACTION_RECOGNIZE_NOW -> triggerRecognitionCycle(force = true)
-                      ACTION_POLL_TICK, null -> triggerRecognitionCycle(force = false)
+                      ACTION_RECOGNIZE_NOW -> {
+                          manualRequested = true
+                      }
+                  }
+                  if (loopJob?.isActive != true) {
+                      startAutoLoop()
                   }
                   return START_STICKY
               }
 
-              private fun triggerRecognitionCycle(force: Boolean) {
-                  serviceScope.launch {
-                      if (!force && NowPlayingStore.hasRecentOfflineMatch(this@AmbientListeningService, 90_000L)) {
-                          consecutiveMisses = 0
-                          scheduleNextWake(90_000L)
-                          return@launch
-                      }
-                      if (!force && !shouldListenNow()) {
-                          updateStatus("Skipped (local media/call/mic busy)")
-                          scheduleNextWake(120_000L)
-                          return@launch
-                      }
-                      try {
-                          if (force) {
-                              NowPlayingStore.setListening(this@AmbientListeningService, true)
-                              sendBroadcast(Intent(ACTION_TRACK_UPDATED).setPackage(packageName))
+              private fun isCharging(): Boolean {
+                  val battery = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                  val plugged = battery?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0
+                  return plugged != 0
+              }
+
+              private fun startAutoLoop() {
+                  loopJob?.cancel()
+                  loopJob = serviceScope.launch {
+                      var lastAutoRunMs = 0L
+                      while (isActive) {
+                          val now = System.currentTimeMillis()
+                          val intervalMs = NowPlayingStore.getTriggerIntervalSec(this@AmbientListeningService) * 1000L
+
+                          if (manualRequested) {
+                              manualRequested = false
+                              executeCycle(force = true)
+                              lastAutoRunMs = System.currentTimeMillis()
+                              continue
                           }
-                          runPipeline(force)
-                      } finally {
-                          NowPlayingStore.setListening(this@AmbientListeningService, false)
+
+                          if (now - lastAutoRunMs >= intervalMs) {
+                              val charging = isCharging()
+                              val pauseUntil = NowPlayingStore.getPauseUntilMs(this@AmbientListeningService)
+
+                              when {
+                                  !shouldListenNow() -> {
+                                      updateStatus("Paused (phone playing media / on call)")
+                                      // Check again in 5s so resuming after pausing media is fast
+                                      lastAutoRunMs = now - intervalMs + 5_000L
+                                  }
+                                  !charging && now < pauseUntil -> {
+                                      val remSec = ((pauseUntil - now) / 1000L).coerceAtLeast(1L)
+                                      updateStatus("Matched — pausing triggers (${remSec}s left)")
+                                      lastAutoRunMs = now - intervalMs + 5_000L
+                                  }
+                                  else -> {
+                                      executeCycle(force = false)
+                                      lastAutoRunMs = System.currentTimeMillis()
+                                  }
+                              }
+                          }
+                          delay(1_000L)
+                      }
+                  }
+              }
+
+              private suspend fun executeCycle(force: Boolean) {
+                  try {
+                      if (force) {
+                          NowPlayingStore.setListening(this, true)
                           sendBroadcast(Intent(ACTION_TRACK_UPDATED).setPackage(packageName))
                       }
+                      runPipeline(force)
+                  } finally {
+                      NowPlayingStore.setListening(this, false)
+                      sendBroadcast(Intent(ACTION_TRACK_UPDATED).setPackage(packageName))
                   }
               }
 
@@ -1180,25 +1225,25 @@ jobs:
               private suspend fun runPipeline(force: Boolean) {
                   val sampleRate = 16000
                   if (!force) {
-                      updateStatus("Listening (2s gate on cpu0–5)...")
+                      updateStatus("Auto check (2s gate on cpu0–5)...")
                       val gateSamples = capturePcm(sampleRate, durationSec = 2) ?: run {
                           updateStatus("Mic unavailable — check permission")
-                          scheduleNextWake(120_000L)
                           return
                       }
                       val rms = NativeAudioUtils.computeRmsDbfs(gateSamples, gateSamples.size)
-                      if (rms < -55.0f) {
+                      if (rms < -60.0f) {
                           updateStatus(String.format(Locale.US, "Quiet room (%.1f dBFS)", rms))
-                          onSilenceOrMiss()
+                          clearActiveSong()
                           return
                       }
                       val prob = yamnet.musicProbability(gateSamples)
-                      if (prob < 0.20f) {
+                      if (prob < 0.10f) {
                           updateStatus(String.format(Locale.US, "No music (%.1f dBFS, YAMNet %.0f%%)", rms, prob * 100f))
-                          onSilenceOrMiss()
+                          clearActiveSong()
                           return
                       }
                       updateStatus(String.format(Locale.US, "Music heard (%.0f%%) → Asking AMM Offline DB...", prob * 100f))
+                      delay(300L) // Ensure mic is cleanly released before AMM grabs it
                   } else {
                       updateStatus("Manual check → Asking AMM Offline DB...")
                   }
@@ -1209,13 +1254,9 @@ jobs:
                           delay(500L)
                           val cur = NowPlayingStore.current(this)
                           if (cur != null && cur.source == "offline_db" && cur.timestamp >= startTs) {
-                              consecutiveMisses = 0
-                              scheduleNextWake(90_000L)
                               return
                           }
                           if (step >= 6 && step % 3 == 0 && AmmBridgeListener.scanActiveNotifications(this)) {
-                              consecutiveMisses = 0
-                              scheduleNextWake(90_000L)
                               return
                           }
                       }
@@ -1224,21 +1265,26 @@ jobs:
                   updateStatus("Offline DB missed → Checking Shazam...")
                   val clip = capturePcm(sampleRate, durationSec = 6) ?: run {
                       updateStatus("Mic capture failed for Shazam")
-                      onSilenceOrMiss()
+                      clearActiveSong()
                       return
                   }
                   when (val res = ShazamRecognizer.recognize(clip)) {
                       is ShazamRecognizer.Result.Match -> {
-                          consecutiveMisses = 0
                           NowPlayingStore.update(this, res.title, res.artist, source = "shazam")
                           updateStatus("Matched (Shazam): ${res.title} by ${res.artist}")
                           notifySurfaces(this)
-                          scheduleNextWake(90_000L)
                       }
                       is ShazamRecognizer.Result.NoMatch -> {
                           updateStatus(res.reason)
-                          onSilenceOrMiss()
+                          clearActiveSong()
                       }
+                  }
+              }
+
+              private fun clearActiveSong() {
+                  if (NowPlayingStore.current(this) != null) {
+                      NowPlayingStore.clearCurrent(this)
+                      notifySurfaces(this)
                   }
               }
 
@@ -1273,34 +1319,6 @@ jobs:
                   }
               }
 
-              private fun onSilenceOrMiss() {
-                  NowPlayingStore.clearCurrent(this)
-                  notifySurfaces(this)
-                  consecutiveMisses = (consecutiveMisses + 1).coerceAtMost(4)
-                  val nextDelay = when (consecutiveMisses) {
-                      1 -> 60_000L
-                      2 -> 90_000L
-                      3 -> 120_000L
-                      else -> 180_000L
-                  }
-                  scheduleNextWake(nextDelay)
-              }
-
-              private fun scheduleNextWake(delayMs: Long) {
-                  val am = getSystemService(AlarmManager::class.java)
-                  val pi = PendingIntent.getService(
-                      this,
-                      0,
-                      Intent(this, AmbientListeningService::class.java).setAction(ACTION_POLL_TICK),
-                      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                  )
-                  am.setAndAllowWhileIdle(
-                      AlarmManager.ELAPSED_REALTIME_WAKEUP,
-                      SystemClock.elapsedRealtime() + delayMs,
-                      pi
-                  )
-              }
-
               private fun updateStatus(msg: String) {
                   NowPlayingStore.setStatus(this, msg)
                   sendBroadcast(Intent(ACTION_TRACK_UPDATED).setPackage(packageName))
@@ -1317,14 +1335,14 @@ jobs:
                   return NotificationCompat.Builder(this, channelId)
                       .setSmallIcon(R.drawable.ic_pixel_music_note)
                       .setContentTitle("Now Playing")
-                      .setContentText("Offline DB first • Keyless Shazam active")
+                      .setContentText("Auto-loop active • Offline DB + Shazam")
                       .setOngoing(true)
                       .setSilent(true)
                       .build()
               }
 
               override fun onDestroy() {
-                  runCatching { unregisterReceiver(screenReceiver) }
+                  loopJob?.cancel()
                   yamnet.close()
                   serviceScope.cancel()
                   workerExecutor.shutdown()
@@ -1334,7 +1352,6 @@ jobs:
               override fun onBind(intent: Intent?): IBinder? = null
 
               companion object {
-                  const val ACTION_POLL_TICK = "com.s25.ambientmusic.POLL_TICK"
                   const val ACTION_RECOGNIZE_NOW = "com.s25.ambientmusic.RECOGNIZE_NOW"
                   const val ACTION_STOP = "com.s25.ambientmusic.STOP"
                   const val ACTION_TRACK_UPDATED = "com.s25.ambientmusic.TRACK_UPDATED"
@@ -1402,13 +1419,14 @@ jobs:
               }
 
               override fun onDismiss(smartspacerId: String, targetId: String): Boolean {
+                  // Clears active track AND removes the 2-minute cooldown so triggering can resume
                   NowPlayingStore.clearCurrent(provideContext())
                   return true
               }
           }
           EOF
 
-          # 18. Movable Pixel Lock Screen Overlay (FIXED: Clean re-layout + 2-line wrap + no clipping)
+          # 18. Movable Pixel Lock Screen Overlay
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/ui/LockScreenOverlayService.kt
           package com.s25.ambientmusic.ui
 
@@ -1637,7 +1655,6 @@ jobs:
                       }
                   }
 
-                  // Force clean re-measure & layout update so WRAP_CONTENT never clips text
                   containerView?.let { row ->
                       overlayParams?.let { params ->
                           val maxX = (screenW * 0.35f).toInt()
@@ -1671,7 +1688,7 @@ jobs:
           }
           EOF
 
-          # 19. MainActivity.kt
+          # 19. MainActivity.kt (Added Trigger Interval Slider: 15s - 300s)
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/ui/MainActivity.kt
           package com.s25.ambientmusic.ui
 
@@ -1755,7 +1772,7 @@ jobs:
                       typeface = Typeface.DEFAULT_BOLD
                   }
                   val subtitle = TextView(this).apply {
-                      text = "Offline AMM DB first • Keyless Shazam fallback • cpu0–cpu5 • BitChord"
+                      text = "Auto-loop • Offline AMM DB + Shazam • 2m match pause (unlimited on charge)"
                       textSize = 13f
                       setPadding(0, dp(4), 0, dp(12))
                   }
@@ -1789,6 +1806,30 @@ jobs:
                                   .setAction(AmbientListeningService.ACTION_RECOGNIZE_NOW)
                           )
                       }
+                  }
+
+                  // Trigger Interval Slider (15s to 300s in 15s steps; default 60s)
+                  val curInterval = NowPlayingStore.getTriggerIntervalSec(this)
+                  val tvInterval = TextView(this).apply {
+                      text = "Auto-trigger interval: ${curInterval}s"
+                      textSize = 14f
+                      typeface = Typeface.DEFAULT_BOLD
+                      setPadding(0, dp(14), 0, dp(4))
+                  }
+                  val seekInterval = SeekBar(this).apply {
+                      max = 19 // (progress + 1) * 15 -> 15s..300s
+                      progress = ((curInterval / 15) - 1).coerceIn(0, 19)
+                      setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                          override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                              val sec = (p + 1) * 15
+                              tvInterval.text = "Auto-trigger interval: ${sec}s"
+                              if (fromUser) {
+                                  NowPlayingStore.setTriggerIntervalSec(this@MainActivity, sec)
+                              }
+                          }
+                          override fun onStartTrackingTouch(sb: SeekBar?) = Unit
+                          override fun onStopTrackingTouch(sb: SeekBar?) = Unit
+                      })
                   }
 
                   val btnPerms = Button(this).apply {
@@ -1830,7 +1871,7 @@ jobs:
                   }
 
                   val btnStart = Button(this).apply {
-                      text = "4. Start Hybrid Listener (cpu0–cpu5)"
+                      text = "4. Start Auto-Loop Listener (cpu0–cpu5)"
                       setOnClickListener {
                           if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO)
                               != PackageManager.PERMISSION_GRANTED
@@ -1842,12 +1883,12 @@ jobs:
                               this@MainActivity,
                               Intent(this@MainActivity, AmbientListeningService::class.java)
                           )
-                          Toast.makeText(this@MainActivity, "Hybrid listening active", Toast.LENGTH_SHORT).show()
+                          Toast.makeText(this@MainActivity, "Auto-loop active", Toast.LENGTH_SHORT).show()
                       }
                   }
 
                   val btnStop = Button(this).apply {
-                      text = "Stop Hybrid Listener"
+                      text = "Stop Listener"
                       setOnClickListener {
                           startService(
                               Intent(this@MainActivity, AmbientListeningService::class.java)
@@ -1956,6 +1997,7 @@ jobs:
 
                   listOf(
                       title, subtitle, statusView, btnRecognizeNow,
+                      tvInterval, seekInterval,
                       btnPerms, btnAmmBridge, btnShizuku, btnStart, btnStop, btnLockOverlay,
                       posTitle, tvY, seekY, tvX, seekX, btnResetPos,
                       historyHeaderRow, historyContainer
@@ -2062,6 +2104,6 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: NowPlaying-S25-Complete-APK
+          name: NowPlaying-S25-AutoLoop-APK
           path: app/build/outputs/apk/debug/app-debug.apk
           retention-days: 14
