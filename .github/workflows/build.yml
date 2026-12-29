@@ -1,4 +1,4 @@
-name: Build S25 Ambient Music (Optimized + YAMNet Fixed)
+name: Build S25 Ambient Music (Local Media Auto-Clear)
 
 on:
   push:
@@ -93,8 +93,8 @@ jobs:
                   applicationId = "com.s25.ambientmusic"
                   minSdk = 34
                   targetSdk = 35
-                  versionCode = 13
-                  versionName = "2.2-s25-yamnet-fixed"
+                  versionCode = 14
+                  versionName = "2.3-s25-media-clear"
 
                   ndk {
                       abiFilters += "arm64-v8a"
@@ -723,7 +723,7 @@ jobs:
           }
           EOF
 
-          # 14. MusicGateYamnet.kt (FIXED: Scans Singing 27 + Music/Genres 132..276 across full 2s clip)
+          # 14. MusicGateYamnet.kt
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/core/MusicGateYamnet.kt
           package com.s25.ambientmusic.core
 
@@ -1080,7 +1080,7 @@ jobs:
           }
           EOF
 
-          # 16. AmbientListeningService.kt (Instant manual wake + auto-loop)
+          # 16. AmbientListeningService.kt (ADDED: Immediate auto-clear when local media starts)
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/service/AmbientListeningService.kt
           package com.s25.ambientmusic.service
 
@@ -1178,6 +1178,12 @@ jobs:
                       while (isActive) {
                           val now = System.currentTimeMillis()
                           val intervalMs = NowPlayingStore.getTriggerIntervalSec(this@AmbientListeningService) * 1000L
+
+                          // Zero-battery check: immediately clear ambient song if local media starts playing
+                          if (audioManager.isMusicActive && NowPlayingStore.current(this@AmbientListeningService) != null) {
+                              clearActiveSong()
+                              updateStatus("Paused (phone playing media)")
+                          }
 
                           if (manualWakeChannel.tryReceive().isSuccess) {
                               executeCycle(force = true)
@@ -1438,7 +1444,7 @@ jobs:
           }
           EOF
 
-          # 18. Movable Pixel Lock Screen Overlay
+          # 18. Movable Pixel Lock Screen Overlay (FIXED: Hides ambient song while local media plays)
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/ui/LockScreenOverlayService.kt
           package com.s25.ambientmusic.ui
 
@@ -1453,6 +1459,7 @@ jobs:
           import android.graphics.PixelFormat
           import android.graphics.Typeface
           import android.graphics.drawable.GradientDrawable
+          import android.media.AudioManager
           import android.text.TextUtils
           import android.util.TypedValue
           import android.view.Gravity
@@ -1524,6 +1531,8 @@ jobs:
                   val density = resources.displayMetrics.density
                   val screenW = resources.displayMetrics.widthPixels
                   val track = NowPlayingStore.current(this)
+                  val am = getSystemService(AudioManager::class.java)
+                  val activeTrack = if (am?.isMusicActive == true) null else track
                   val listening = NowPlayingStore.isListening(this)
                   val maxTextWidth = (screenW * 0.72f).toInt()
 
@@ -1620,7 +1629,12 @@ jobs:
                                               (params.y / density).toInt()
                                           )
                                       } else {
-                                          val currentTrack = NowPlayingStore.current(this@LockScreenOverlayService)
+                                          val audioMgr = getSystemService(AudioManager::class.java)
+                                          val currentTrack = if (audioMgr?.isMusicActive == true) {
+                                              null
+                                          } else {
+                                              NowPlayingStore.current(this@LockScreenOverlayService)
+                                          }
                                           val tappedIcon = event.x <= (circleSize + (14 * density))
                                           if (currentTrack == null || tappedIcon) {
                                               runCatching {
@@ -1657,9 +1671,9 @@ jobs:
                           labelView?.visibility = View.VISIBLE
                           labelView?.text = "Listening..."
                       }
-                      track != null -> {
+                      activeTrack != null -> {
                           labelView?.visibility = View.VISIBLE
-                          labelView?.text = "${track.title} by ${track.artist}"
+                          labelView?.text = "${activeTrack.title} by ${activeTrack.artist}"
                       }
                       else -> {
                           labelView?.visibility = View.GONE
@@ -2116,6 +2130,6 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: NowPlaying-S25-YamnetFixed-APK
+          name: NowPlaying-S25-MediaClear-APK
           path: app/build/outputs/apk/debug/app-debug.apk
           retention-days: 14
