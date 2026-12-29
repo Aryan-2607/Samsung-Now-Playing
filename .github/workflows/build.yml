@@ -1,4 +1,4 @@
-name: Build S25 Ambient Music (Full)
+name: Build S25 Ambient Music (100% Fixed)
 
 on:
   push:
@@ -29,7 +29,7 @@ jobs:
         with:
           gradle-version: 8.11.1
 
-      - name: Scaffold S25 Ambient Music Project
+      - name: Scaffold Fixed S25 Ambient Music Project
         run: |
           mkdir -p app/src/main/cpp \
                    app/src/main/assets \
@@ -93,8 +93,8 @@ jobs:
                   applicationId = "com.s25.ambientmusic"
                   minSdk = 34
                   targetSdk = 35
-                  versionCode = 6
-                  versionName = "1.5-s25-movable"
+                  versionCode = 7
+                  versionName = "1.6-s25-fixed"
 
                   ndk {
                       abiFilters += "arm64-v8a"
@@ -226,6 +226,7 @@ jobs:
               <queries>
                   <package android:name="com.music.bitchord" />
                   <package android:name="com.kieronquinn.app.ambientmusicmod" />
+                  <package android:name="com.kieronquinn.app.pixelambientservices" />
                   <package android:name="com.google.android.as" />
                   <package android:name="moe.shizuku.privileged.api" />
               </queries>
@@ -358,7 +359,7 @@ jobs:
           }
           EOF
 
-          # 10. AmmTrigger.kt
+          # 10. AmmTrigger.kt (FIXED: Uses official RUN_RECOGNITION action)
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/core/AmmTrigger.kt
           package com.s25.ambientmusic.core
 
@@ -367,7 +368,7 @@ jobs:
 
           object AmmTrigger {
               private const val AMM_PKG = "com.kieronquinn.app.ambientmusicmod"
-              private const val AMM_ACTION_RECOGNIZE = "com.kieronquinn.app.ambientmusicmod.action.RECOGNIZE"
+              private const val AMM_ACTION_RUN = "com.kieronquinn.app.ambientmusicmod.action.RUN_RECOGNITION"
 
               fun isAmmInstalled(context: Context): Boolean {
                   return runCatching {
@@ -380,12 +381,12 @@ jobs:
                   if (!isAmmInstalled(context)) return false
                   runCatching {
                       context.sendBroadcast(
-                          Intent(AMM_ACTION_RECOGNIZE).setPackage(AMM_PKG)
+                          Intent(AMM_ACTION_RUN).setPackage(AMM_PKG)
                       )
                   }
                   if (ShizukuOptimizer.hasPermission()) {
                       ShizukuOptimizer.runShellCommand(
-                          "am broadcast -a $AMM_ACTION_RECOGNIZE -p $AMM_PKG"
+                          "am broadcast -a $AMM_ACTION_RUN -p $AMM_PKG"
                       )
                   }
                   return true
@@ -423,7 +424,7 @@ jobs:
           }
           EOF
 
-          # 12. NowPlayingStore.kt (Track state, 200-song History, + Lock Screen X/Y position)
+          # 12. NowPlayingStore.kt (Track state, History, Lock Screen X/Y, + Live Debug Status)
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/core/NowPlayingStore.kt
           package com.s25.ambientmusic.core
 
@@ -436,11 +437,23 @@ jobs:
               private const val KEY_HISTORY = "history_json"
               private const val KEY_LOCK_X_DP = "lock_x_dp"
               private const val KEY_LOCK_Y_DP = "lock_y_dp"
+              private const val KEY_STATUS = "last_status"
               private const val EXPIRY_MS = 180_000L
               private const val MAX_HISTORY = 200
               private const val DEDUP_WINDOW_MS = 300_000L
 
               data class Track(val title: String, val artist: String, val source: String, val timestamp: Long)
+
+              fun setStatus(context: Context, status: String) {
+                  context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                      .putString(KEY_STATUS, status)
+                      .apply()
+              }
+
+              fun getStatus(context: Context): String {
+                  return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                      .getString(KEY_STATUS, "Idle — tap Start or Recognize Now") ?: "Idle"
+              }
 
               fun update(context: Context, title: String, artist: String, source: String) {
                   val now = System.currentTimeMillis()
@@ -560,7 +573,7 @@ jobs:
           }
           EOF
 
-          # 13. AmmBridgeListener.kt (Captures AMM offline DB matches + auto-clears on removal)
+          # 13. AmmBridgeListener.kt (FIXED: Parses Title, Text & BigText across all AMM/PAS packages)
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/service/AmmBridgeListener.kt
           package com.s25.ambientmusic.service
 
@@ -574,6 +587,7 @@ jobs:
               companion object {
                   private val NOW_PLAYING_PACKAGES = setOf(
                       "com.kieronquinn.app.ambientmusicmod",
+                      "com.kieronquinn.app.pixelambientservices",
                       "com.google.android.as"
                   )
               }
@@ -585,27 +599,45 @@ jobs:
                   val extras = sbn.notification?.extras ?: return
                   val rawTitle = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
                   val rawText = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+                  val rawBig = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim().orEmpty()
 
-                  if (rawTitle.isEmpty() || rawTitle.contains("Ambient Music", ignoreCase = true) ||
-                      rawTitle.contains("Now Playing", ignoreCase = true) ||
-                      rawTitle.contains("Downloading", ignoreCase = true)
+                  // Ignore progress/downloading/service-status notifications
+                  val combined = "$rawTitle $rawText"
+                  if (combined.contains("Downloading", ignoreCase = true) ||
+                      combined.contains("Updating", ignoreCase = true) ||
+                      combined.contains("Service running", ignoreCase = true)
                   ) {
                       return
                   }
 
-                  val (title, artist) = if (rawTitle.contains(" by ")) {
-                      val parts = rawTitle.split(" by ", limit = 2)
-                      parts[0].trim() to parts[1].trim()
-                  } else if (rawText.isNotEmpty() && !rawText.contains("Tap to", ignoreCase = true)) {
-                      rawTitle to rawText
-                  } else {
-                      return
-                  }
+                  val parsed = parseByPattern(rawTitle)
+                      ?: parseByPattern(rawText)
+                      ?: parseByPattern(rawBig)
+                      ?: if (rawTitle.isNotEmpty() &&
+                          !rawTitle.equals("Now Playing", ignoreCase = true) &&
+                          !rawTitle.contains("Ambient Music", ignoreCase = true) &&
+                          rawText.isNotEmpty() &&
+                          !rawText.contains("Tap to", ignoreCase = true)
+                      ) {
+                          rawTitle to rawText
+                      } else {
+                          null
+                      }
 
-                  if (title.isNotEmpty() && artist.isNotEmpty()) {
+                  if (parsed != null) {
+                      val (title, artist) = parsed
                       NowPlayingStore.update(this, title, artist, source = "offline_db")
+                      NowPlayingStore.setStatus(this, "Matched (Offline DB): $title by $artist")
                       AmbientListeningService.notifySurfaces(this)
                   }
+              }
+
+              private fun parseByPattern(text: String): Pair<String, String>? {
+                  if (!text.contains(" by ")) return null
+                  val idx = text.lastIndexOf(" by ")
+                  val title = text.substring(0, idx).trim()
+                  val artist = text.substring(idx + 4).trim()
+                  return if (title.isNotEmpty() && artist.isNotEmpty()) title to artist else null
               }
 
               override fun onNotificationRemoved(sbn: StatusBarNotification?) {
@@ -619,7 +651,7 @@ jobs:
           }
           EOF
 
-          # 14. MusicGateYamnet.kt
+          # 14. MusicGateYamnet.kt (Returns probability so diagnostics can show it)
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/core/MusicGateYamnet.kt
           package com.s25.ambientmusic.core
 
@@ -641,17 +673,16 @@ jobs:
                   interpreter = Interpreter(loadModel(context, "yamnet.tflite"), options)
               }
 
-              fun isMusicPlaying(pcm16k: ShortArray, threshold: Float = 0.35f): Boolean {
+              fun musicProbability(pcm16k: ShortArray): Float {
                   val frameSize = 15600
-                  if (pcm16k.size < frameSize) return false
+                  if (pcm16k.size < frameSize) return 0f
 
                   val input = FloatArray(frameSize) { i -> pcm16k[i] / 32768.0f }
                   val outShape = interpreter.getOutputTensor(0).shape()
                   val scores = Array(outShape[0]) { FloatArray(outShape[1]) }
 
                   interpreter.run(input, scores)
-                  val maxMusicProb = scores.maxOfOrNull { it[musicClassIndex] } ?: 0f
-                  return maxMusicProb >= threshold
+                  return scores.maxOfOrNull { it[musicClassIndex] } ?: 0f
               }
 
               fun close() = interpreter.close()
@@ -665,7 +696,7 @@ jobs:
           }
           EOF
 
-          # 15. AudDRecognizer.kt
+          # 15. AudDRecognizer.kt (Returns detailed error if token quota is hit)
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/core/AudDRecognizer.kt
           package com.s25.ambientmusic.core
 
@@ -686,9 +717,12 @@ jobs:
                   .readTimeout(15, TimeUnit.SECONDS)
                   .build()
 
-              data class Match(val title: String, val artist: String)
+              sealed class Result {
+                  data class Match(val title: String, val artist: String) : Result()
+                  data class NoMatch(val reason: String) : Result()
+              }
 
-              fun recognize(pcm16k: ShortArray, apiToken: String): Match? {
+              fun recognize(pcm16k: ShortArray, apiToken: String): Result {
                   val wavBytes = encodeWav(pcm16k, sampleRate = 16000)
                   val body = MultipartBody.Builder()
                       .setType(MultipartBody.FORM)
@@ -703,14 +737,24 @@ jobs:
 
                   return runCatching {
                       client.newCall(req).execute().use { resp ->
-                          if (!resp.isSuccessful) return null
-                          val json = JSONObject(resp.body?.string() ?: return null)
-                          val result = json.optJSONObject("result") ?: return null
+                          val text = resp.body?.string().orEmpty()
+                          if (!resp.isSuccessful) return Result.NoMatch("HTTP ${resp.code}")
+                          val json = JSONObject(text)
+                          if (json.optString("status") == "error") {
+                              val errMsg = json.optJSONObject("error")?.optString("error_message") ?: "API error"
+                              return Result.NoMatch("AudD: $errMsg")
+                          }
+                          val result = json.optJSONObject("result")
+                              ?: return Result.NoMatch("AudD: No song match")
                           val title = result.optString("title", "").trim()
                           val artist = result.optString("artist", "").trim()
-                          if (title.isNotEmpty()) Match(title, artist.ifEmpty { "Unknown Artist" }) else null
+                          if (title.isNotEmpty()) {
+                              Result.Match(title, artist.ifEmpty { "Unknown Artist" })
+                          } else {
+                              Result.NoMatch("AudD: Empty title")
+                          }
                       }
-                  }.getOrNull()
+                  }.getOrElse { Result.NoMatch("Network error: ${it.message}") }
               }
 
               private fun encodeWav(pcm: ShortArray, sampleRate: Int): ByteArray {
@@ -740,7 +784,7 @@ jobs:
           }
           EOF
 
-          # 16. AmbientListeningService.kt (Auto-clears active song on silence)
+          # 16. AmbientListeningService.kt (FIXED: MIC source, -55dBFS gate, 0.20 YAMNet, manual trigger)
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/service/AmbientListeningService.kt
           package com.s25.ambientmusic.service
 
@@ -779,6 +823,7 @@ jobs:
           import kotlinx.coroutines.cancel
           import kotlinx.coroutines.delay
           import kotlinx.coroutines.launch
+          import java.util.Locale
           import java.util.concurrent.Executors
 
           class AmbientListeningService : Service() {
@@ -800,7 +845,7 @@ jobs:
                   override fun onReceive(context: Context, intent: Intent) {
                       if (intent.action == Intent.ACTION_SCREEN_ON) {
                           consecutiveMisses = 0
-                          triggerRecognitionCycle()
+                          triggerRecognitionCycle(force = false)
                       }
                   }
               }
@@ -819,28 +864,31 @@ jobs:
               }
 
               override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-                  if (intent?.action == ACTION_STOP) {
-                      stopSelf()
-                      return START_NOT_STICKY
-                  }
-                  if (intent?.action == ACTION_POLL_TICK || intent == null) {
-                      triggerRecognitionCycle()
+                  when (intent?.action) {
+                      ACTION_STOP -> {
+                          updateStatus("Stopped")
+                          stopSelf()
+                          return START_NOT_STICKY
+                      }
+                      ACTION_RECOGNIZE_NOW -> triggerRecognitionCycle(force = true)
+                      ACTION_POLL_TICK, null -> triggerRecognitionCycle(force = false)
                   }
                   return START_STICKY
               }
 
-              private fun triggerRecognitionCycle() {
+              private fun triggerRecognitionCycle(force: Boolean) {
                   serviceScope.launch {
-                      if (NowPlayingStore.hasRecentOfflineMatch(this@AmbientListeningService, 90_000L)) {
+                      if (!force && NowPlayingStore.hasRecentOfflineMatch(this@AmbientListeningService, 90_000L)) {
                           consecutiveMisses = 0
                           scheduleNextWake(90_000L)
                           return@launch
                       }
-                      if (!shouldListenNow()) {
+                      if (!force && !shouldListenNow()) {
+                          updateStatus("Skipped (local media/call/mic busy)")
                           scheduleNextWake(120_000L)
                           return@launch
                       }
-                      runPipeline()
+                      runPipeline(force)
                   }
               }
 
@@ -852,22 +900,33 @@ jobs:
               }
 
               @SuppressLint("MissingPermission")
-              private suspend fun runPipeline() {
+              private suspend fun runPipeline(force: Boolean) {
                   val sampleRate = 16000
-                  val gateSamples = capturePcm(sampleRate, durationSec = 2) ?: run {
-                      scheduleNextWake(120_000L)
-                      return
-                  }
-                  if (NativeAudioUtils.computeRmsDbfs(gateSamples, gateSamples.size) < -45.0f) {
-                      onSilenceOrMiss()
-                      return
-                  }
-                  if (!yamnet.isMusicPlaying(gateSamples)) {
-                      onSilenceOrMiss()
-                      return
+                  if (!force) {
+                      updateStatus("Listening (2s gate on cpu0–5)...")
+                      val gateSamples = capturePcm(sampleRate, durationSec = 2) ?: run {
+                          updateStatus("Mic unavailable — check permission")
+                          scheduleNextWake(120_000L)
+                          return
+                      }
+                      val rms = NativeAudioUtils.computeRmsDbfs(gateSamples, gateSamples.size)
+                      if (rms < -55.0f) {
+                          updateStatus(String.format(Locale.US, "Quiet room (%.1f dBFS)", rms))
+                          onSilenceOrMiss()
+                          return
+                      }
+                      val prob = yamnet.musicProbability(gateSamples)
+                      if (prob < 0.20f) {
+                          updateStatus(String.format(Locale.US, "No music (%.1f dBFS, YAMNet %.0f%%)", rms, prob * 100f))
+                          onSilenceOrMiss()
+                          return
+                      }
+                      updateStatus(String.format(Locale.US, "Music heard (%.0f%%) → Asking AMM Offline DB...", prob * 100f))
+                  } else {
+                      updateStatus("Manual check → Asking AMM Offline DB...")
                   }
 
-                  // Tier 1: Actively nudge AMM's offline Now Playing DB first and wait 6s
+                  // Tier 1: Trigger AMM's offline Now Playing DB via RUN_RECOGNITION and wait 6s
                   if (AmmTrigger.triggerOfflineRecognition(this)) {
                       delay(6_000L)
                       if (NowPlayingStore.hasRecentOfflineMatch(this, 15_000L)) {
@@ -877,19 +936,25 @@ jobs:
                       }
                   }
 
-                  // Tier 2: Offline DB missed -> Fall back to AudD online recognition
+                  // Tier 2: Offline DB missed -> Capture 6s clip & call AudD online
+                  updateStatus("Offline DB missed → Checking AudD online...")
                   val clip = capturePcm(sampleRate, durationSec = 6) ?: run {
+                      updateStatus("Mic capture failed for AudD")
                       onSilenceOrMiss()
                       return
                   }
-                  val match = AudDRecognizer.recognize(clip, NowPlayingStore.getApiToken(this))
-                  if (match != null) {
-                      consecutiveMisses = 0
-                      NowPlayingStore.update(this, match.title, match.artist, source = "online")
-                      notifySurfaces(this)
-                      scheduleNextWake(90_000L)
-                  } else {
-                      onSilenceOrMiss()
+                  when (val res = AudDRecognizer.recognize(clip, NowPlayingStore.getApiToken(this))) {
+                      is AudDRecognizer.Result.Match -> {
+                          consecutiveMisses = 0
+                          NowPlayingStore.update(this, res.title, res.artist, source = "online")
+                          updateStatus("Matched (Online): ${res.title} by ${res.artist}")
+                          notifySurfaces(this)
+                          scheduleNextWake(90_000L)
+                      }
+                      is AudDRecognizer.Result.NoMatch -> {
+                          updateStatus(res.reason)
+                          onSilenceOrMiss()
+                      }
                   }
               }
 
@@ -900,7 +965,7 @@ jobs:
                       sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
                   )
                   val recorder = AudioRecord(
-                      MediaRecorder.AudioSource.UNPROCESSED,
+                      MediaRecorder.AudioSource.MIC,
                       sampleRate,
                       AudioFormat.CHANNEL_IN_MONO,
                       AudioFormat.ENCODING_PCM_16BIT,
@@ -925,10 +990,8 @@ jobs:
               }
 
               private fun onSilenceOrMiss() {
-                  if (NowPlayingStore.current(this) != null) {
-                      NowPlayingStore.clearCurrent(this)
-                      notifySurfaces(this)
-                  }
+                  NowPlayingStore.clearCurrent(this)
+                  notifySurfaces(this)
                   consecutiveMisses = (consecutiveMisses + 1).coerceAtMost(4)
                   val nextDelay = when (consecutiveMisses) {
                       1 -> 60_000L
@@ -952,6 +1015,11 @@ jobs:
                       SystemClock.elapsedRealtime() + delayMs,
                       pi
                   )
+              }
+
+              private fun updateStatus(msg: String) {
+                  NowPlayingStore.setStatus(this, msg)
+                  sendBroadcast(Intent(ACTION_TRACK_UPDATED).setPackage(packageName))
               }
 
               private fun buildForegroundNotification(): Notification {
@@ -983,6 +1051,7 @@ jobs:
 
               companion object {
                   const val ACTION_POLL_TICK = "com.s25.ambientmusic.POLL_TICK"
+                  const val ACTION_RECOGNIZE_NOW = "com.s25.ambientmusic.RECOGNIZE_NOW"
                   const val ACTION_STOP = "com.s25.ambientmusic.STOP"
                   const val ACTION_TRACK_UPDATED = "com.s25.ambientmusic.TRACK_UPDATED"
 
@@ -1273,7 +1342,7 @@ jobs:
           }
           EOF
 
-          # 19. MainActivity.kt (Controls + Lock Screen Position Sliders + History)
+          # 19. MainActivity.kt (Live Status Banner + Recognize Now + Sliders + History)
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/ui/MainActivity.kt
           package com.s25.ambientmusic.ui
 
@@ -1312,12 +1381,13 @@ jobs:
 
           class MainActivity : AppCompatActivity() {
 
+              private lateinit var statusView: TextView
               private lateinit var historyContainer: LinearLayout
               private val timeFormat = SimpleDateFormat("MMM d, h:mm a", Locale.getDefault())
 
               private val trackReceiver = object : BroadcastReceiver() {
                   override fun onReceive(context: Context, intent: Intent) {
-                      renderHistory()
+                      renderUi()
                   }
               }
 
@@ -1357,11 +1427,42 @@ jobs:
                   val subtitle = TextView(this).apply {
                       text = "Offline AMM DB first • Online AudD fallback • cpu0–cpu5 • BitChord"
                       textSize = 13f
-                      setPadding(0, dp(4), 0, dp(16))
+                      setPadding(0, dp(4), 0, dp(12))
+                  }
+
+                  statusView = TextView(this).apply {
+                      textSize = 13f
+                      setTextColor(0xFF90CAF9.toInt())
+                      setPadding(dp(12), dp(10), dp(12), dp(10))
+                      background = GradientDrawable().apply {
+                          setColor(0xFF1A222D.toInt())
+                          cornerRadius = dp(10).toFloat()
+                      }
+                      layoutParams = LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT,
+                          LinearLayout.LayoutParams.WRAP_CONTENT
+                      ).apply { bottomMargin = dp(12) }
+                  }
+
+                  val btnRecognizeNow = Button(this).apply {
+                      text = "Recognize Now (Test Offline DB → AudD)"
+                      setOnClickListener {
+                          if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO)
+                              != PackageManager.PERMISSION_GRANTED
+                          ) {
+                              Toast.makeText(this@MainActivity, "Grant Microphone permission first", Toast.LENGTH_SHORT).show()
+                              return@setOnClickListener
+                          }
+                          ContextCompat.startForegroundService(
+                              this@MainActivity,
+                              Intent(this@MainActivity, AmbientListeningService::class.java)
+                                  .setAction(AmbientListeningService.ACTION_RECOGNIZE_NOW)
+                          )
+                      }
                   }
 
                   val tokenInput = EditText(this).apply {
-                      hint = "AudD API Token (defaults to 'test')"
+                      hint = "AudD API Token (get free 300-req token at dashboard.audd.io)"
                       setText(NowPlayingStore.getApiToken(this@MainActivity))
                   }
 
@@ -1446,20 +1547,6 @@ jobs:
                       }
                   }
 
-                  val btnTest = Button(this).apply {
-                      text = "Test Pixel UI + History (Tap opens BitChord)"
-                      setOnClickListener {
-                          NowPlayingStore.update(this@MainActivity, "No Surprises", "Radiohead", source = "offline_db")
-                          AmbientListeningService.notifySurfaces(this@MainActivity)
-                          renderHistory()
-                          Toast.makeText(
-                              this@MainActivity,
-                              "Pushed test track! Lock screen to drag or tap it.",
-                              Toast.LENGTH_SHORT
-                          ).show()
-                      }
-                  }
-
                   // Lock Screen Position Controls
                   val posTitle = TextView(this).apply {
                       text = "Lock Screen Position (or drag directly on lock screen)"
@@ -1497,7 +1584,7 @@ jobs:
                       setPadding(0, dp(8), 0, 0)
                   }
                   val seekX = SeekBar(this).apply {
-                      max = 300 // maps 0..300 -> -150..+150 dp
+                      max = 300
                       progress = (curX + 150).coerceIn(0, 300)
                       setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                           override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
@@ -1526,7 +1613,6 @@ jobs:
                       }
                   }
 
-                  // History Header Row
                   val historyHeaderRow = LinearLayout(this).apply {
                       orientation = LinearLayout.HORIZONTAL
                       gravity = Gravity.CENTER_VERTICAL
@@ -1542,7 +1628,7 @@ jobs:
                       text = "Clear"
                       setOnClickListener {
                           NowPlayingStore.clearHistory(this@MainActivity)
-                          renderHistory()
+                          renderUi()
                       }
                   }
                   historyHeaderRow.addView(historyTitle)
@@ -1553,18 +1639,18 @@ jobs:
                   }
 
                   listOf(
-                      title, subtitle, tokenInput, btnSaveToken,
-                      btnPerms, btnAmmBridge, btnShizuku, btnStart, btnStop,
-                      btnLockOverlay, btnTest,
+                      title, subtitle, statusView, btnRecognizeNow, tokenInput, btnSaveToken,
+                      btnPerms, btnAmmBridge, btnShizuku, btnStart, btnStop, btnLockOverlay,
                       posTitle, tvY, seekY, tvX, seekX, btnResetPos,
                       historyHeaderRow, historyContainer
                   ).forEach { root.addView(it) }
 
                   setContentView(ScrollView(this).apply { addView(root) })
-                  renderHistory()
+                  renderUi()
               }
 
-              private fun renderHistory() {
+              private fun renderUi() {
+                  statusView.text = "Status: ${NowPlayingStore.getStatus(this)}"
                   val dp = { v: Int -> (v * resources.displayMetrics.density).toInt() }
                   historyContainer.removeAllViews()
                   val items = NowPlayingStore.getHistory(this)
@@ -1636,7 +1722,7 @@ jobs:
 
               override fun onResume() {
                   super.onResume()
-                  renderHistory()
+                  renderUi()
               }
 
               override fun onDestroy() {
@@ -1653,6 +1739,6 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: NowPlaying-S25-Movable-APK
+          name: NowPlaying-S25-Fixed-APK
           path: app/build/outputs/apk/debug/app-debug.apk
           retention-days: 14
