@@ -1,4 +1,4 @@
-name: Build S25 Ambient Music (100% Fixed)
+name: Build S25 Ambient Music (Hybrid + ACRCloud)
 
 on:
   push:
@@ -29,7 +29,7 @@ jobs:
         with:
           gradle-version: 8.11.1
 
-      - name: Scaffold Fixed S25 Ambient Music Project
+      - name: Scaffold S25 Ambient Music Project (ACRCloud)
         run: |
           mkdir -p app/src/main/cpp \
                    app/src/main/assets \
@@ -93,8 +93,8 @@ jobs:
                   applicationId = "com.s25.ambientmusic"
                   minSdk = 34
                   targetSdk = 35
-                  versionCode = 7
-                  versionName = "1.6-s25-fixed"
+                  versionCode = 8
+                  versionName = "1.7-s25-acrcloud"
 
                   ndk {
                       abiFilters += "arm64-v8a"
@@ -359,7 +359,7 @@ jobs:
           }
           EOF
 
-          # 10. AmmTrigger.kt (FIXED: Uses official RUN_RECOGNITION action)
+          # 10. AmmTrigger.kt
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/core/AmmTrigger.kt
           package com.s25.ambientmusic.core
 
@@ -424,7 +424,7 @@ jobs:
           }
           EOF
 
-          # 12. NowPlayingStore.kt (Track state, History, Lock Screen X/Y, + Live Debug Status)
+          # 12. NowPlayingStore.kt (Track state, History, Lock Screen X/Y, + ACRCloud credentials)
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/core/NowPlayingStore.kt
           package com.s25.ambientmusic.core
 
@@ -443,6 +443,7 @@ jobs:
               private const val DEDUP_WINDOW_MS = 300_000L
 
               data class Track(val title: String, val artist: String, val source: String, val timestamp: Long)
+              data class AcrConfig(val host: String, val accessKey: String, val accessSecret: String)
 
               fun setStatus(context: Context, status: String) {
                   context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
@@ -507,6 +508,24 @@ jobs:
                       .apply()
               }
 
+              fun getAcrConfig(context: Context): AcrConfig {
+                  val sp = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                  return AcrConfig(
+                      host = sp.getString("acr_host", "")?.trim().orEmpty(),
+                      accessKey = sp.getString("acr_key", "")?.trim().orEmpty(),
+                      accessSecret = sp.getString("acr_secret", "")?.trim().orEmpty()
+                  )
+              }
+
+              fun setAcrConfig(context: Context, host: String, key: String, secret: String) {
+                  val cleanHost = host.trim().removePrefix("https://").removePrefix("http://").trimEnd('/')
+                  context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                      .putString("acr_host", cleanHost)
+                      .putString("acr_key", key.trim())
+                      .putString("acr_secret", secret.trim())
+                      .apply()
+              }
+
               fun getHistory(context: Context): List<Track> {
                   val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                       .getString(KEY_HISTORY, "[]") ?: "[]"
@@ -559,21 +578,10 @@ jobs:
                       .putString(KEY_HISTORY, arr.toString())
                       .apply()
               }
-
-              fun getApiToken(context: Context): String {
-                  return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                      .getString("audd_token", "test")?.ifBlank { "test" } ?: "test"
-              }
-
-              fun setApiToken(context: Context, token: String) {
-                  context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-                      .putString("audd_token", token.trim().ifBlank { "test" })
-                      .apply()
-              }
           }
           EOF
 
-          # 13. AmmBridgeListener.kt (FIXED: Parses Title, Text & BigText across all AMM/PAS packages)
+          # 13. AmmBridgeListener.kt
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/service/AmmBridgeListener.kt
           package com.s25.ambientmusic.service
 
@@ -601,7 +609,6 @@ jobs:
                   val rawText = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
                   val rawBig = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim().orEmpty()
 
-                  // Ignore progress/downloading/service-status notifications
                   val combined = "$rawTitle $rawText"
                   if (combined.contains("Downloading", ignoreCase = true) ||
                       combined.contains("Updating", ignoreCase = true) ||
@@ -651,7 +658,7 @@ jobs:
           }
           EOF
 
-          # 14. MusicGateYamnet.kt (Returns probability so diagnostics can show it)
+          # 14. MusicGateYamnet.kt
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/core/MusicGateYamnet.kt
           package com.s25.ambientmusic.core
 
@@ -696,10 +703,11 @@ jobs:
           }
           EOF
 
-          # 15. AudDRecognizer.kt (Returns detailed error if token quota is hit)
-          cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/core/AudDRecognizer.kt
+          # 15. AcrCloudRecognizer.kt (Official ACRCloud REST API with HMAC-SHA1)
+          cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/core/AcrCloudRecognizer.kt
           package com.s25.ambientmusic.core
 
+          import android.util.Base64
           import okhttp3.MediaType.Companion.toMediaType
           import okhttp3.MultipartBody
           import okhttp3.OkHttpClient
@@ -710,8 +718,10 @@ jobs:
           import java.nio.ByteBuffer
           import java.nio.ByteOrder
           import java.util.concurrent.TimeUnit
+          import javax.crypto.Mac
+          import javax.crypto.spec.SecretKeySpec
 
-          object AudDRecognizer {
+          object AcrCloudRecognizer {
               private val client = OkHttpClient.Builder()
                   .connectTimeout(10, TimeUnit.SECONDS)
                   .readTimeout(15, TimeUnit.SECONDS)
@@ -722,39 +732,63 @@ jobs:
                   data class NoMatch(val reason: String) : Result()
               }
 
-              fun recognize(pcm16k: ShortArray, apiToken: String): Result {
+              fun recognize(pcm16k: ShortArray, config: NowPlayingStore.AcrConfig): Result {
+                  if (config.host.isEmpty() || config.accessKey.isEmpty() || config.accessSecret.isEmpty()) {
+                      return Result.NoMatch("ACRCloud not configured (add Host, Key & Secret)")
+                  }
+
                   val wavBytes = encodeWav(pcm16k, sampleRate = 16000)
+                  val timestamp = (System.currentTimeMillis() / 1000L).toString()
+                  val stringToSign = "POST\n/v1/identify\n${config.accessKey}\naudio\n1\n$timestamp"
+                  val signature = hmacSha1Base64(stringToSign, config.accessSecret)
+
                   val body = MultipartBody.Builder()
                       .setType(MultipartBody.FORM)
-                      .addFormDataPart("api_token", apiToken)
-                      .addFormDataPart("file", "clip.wav", wavBytes.toRequestBody("audio/wav".toMediaType()))
+                      .addFormDataPart("sample", "clip.wav", wavBytes.toRequestBody("audio/wav".toMediaType()))
+                      .addFormDataPart("sample_bytes", wavBytes.size.toString())
+                      .addFormDataPart("access_key", config.accessKey)
+                      .addFormDataPart("data_type", "audio")
+                      .addFormDataPart("signature_version", "1")
+                      .addFormDataPart("signature", signature)
+                      .addFormDataPart("timestamp", timestamp)
                       .build()
 
                   val req = Request.Builder()
-                      .url("https://api.audd.io/")
+                      .url("https://${config.host}/v1/identify")
                       .post(body)
                       .build()
 
                   return runCatching {
                       client.newCall(req).execute().use { resp ->
                           val text = resp.body?.string().orEmpty()
-                          if (!resp.isSuccessful) return Result.NoMatch("HTTP ${resp.code}")
+                          if (!resp.isSuccessful) return Result.NoMatch("ACRCloud HTTP ${resp.code}")
                           val json = JSONObject(text)
-                          if (json.optString("status") == "error") {
-                              val errMsg = json.optJSONObject("error")?.optString("error_message") ?: "API error"
-                              return Result.NoMatch("AudD: $errMsg")
+                          val status = json.optJSONObject("status")
+                          val code = status?.optInt("code", -1) ?: -1
+                          if (code != 0) {
+                              val msg = status?.optString("msg", "No match") ?: "No match"
+                              return Result.NoMatch("ACRCloud: $msg")
                           }
-                          val result = json.optJSONObject("result")
-                              ?: return Result.NoMatch("AudD: No song match")
-                          val title = result.optString("title", "").trim()
-                          val artist = result.optString("artist", "").trim()
+                          val musicArr = json.optJSONObject("metadata")?.optJSONArray("music")
+                          val first = musicArr?.optJSONObject(0)
+                              ?: return Result.NoMatch("ACRCloud: No song match")
+                          val title = first.optString("title", "").trim()
+                          val artistsArr = first.optJSONArray("artists")
+                          val artist = artistsArr?.optJSONObject(0)?.optString("name", "")?.trim().orEmpty()
                           if (title.isNotEmpty()) {
                               Result.Match(title, artist.ifEmpty { "Unknown Artist" })
                           } else {
-                              Result.NoMatch("AudD: Empty title")
+                              Result.NoMatch("ACRCloud: Empty title")
                           }
                       }
                   }.getOrElse { Result.NoMatch("Network error: ${it.message}") }
+              }
+
+              private fun hmacSha1Base64(data: String, secret: String): String {
+                  val mac = Mac.getInstance("HmacSHA1")
+                  mac.init(SecretKeySpec(secret.toByteArray(Charsets.UTF_8), "HmacSHA1"))
+                  val raw = mac.doFinal(data.toByteArray(Charsets.UTF_8))
+                  return Base64.encodeToString(raw, Base64.NO_WRAP)
               }
 
               private fun encodeWav(pcm: ShortArray, sampleRate: Int): ByteArray {
@@ -784,7 +818,7 @@ jobs:
           }
           EOF
 
-          # 16. AmbientListeningService.kt (FIXED: MIC source, -55dBFS gate, 0.20 YAMNet, manual trigger)
+          # 16. AmbientListeningService.kt (Offline AMM DB -> ACRCloud online fallback)
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/service/AmbientListeningService.kt
           package com.s25.ambientmusic.service
 
@@ -812,8 +846,8 @@ jobs:
           import androidx.core.content.ContextCompat
           import com.kieronquinn.app.smartspacer.sdk.provider.SmartspacerTargetProvider
           import com.s25.ambientmusic.R
+          import com.s25.ambientmusic.core.AcrCloudRecognizer
           import com.s25.ambientmusic.core.AmmTrigger
-          import com.s25.ambientmusic.core.AudDRecognizer
           import com.s25.ambientmusic.core.MusicGateYamnet
           import com.s25.ambientmusic.core.NativeAudioUtils
           import com.s25.ambientmusic.core.NowPlayingStore
@@ -936,22 +970,22 @@ jobs:
                       }
                   }
 
-                  // Tier 2: Offline DB missed -> Capture 6s clip & call AudD online
-                  updateStatus("Offline DB missed → Checking AudD online...")
+                  // Tier 2: Offline DB missed -> Capture 6s clip & call ACRCloud online
+                  updateStatus("Offline DB missed → Checking ACRCloud online...")
                   val clip = capturePcm(sampleRate, durationSec = 6) ?: run {
-                      updateStatus("Mic capture failed for AudD")
+                      updateStatus("Mic capture failed for ACRCloud")
                       onSilenceOrMiss()
                       return
                   }
-                  when (val res = AudDRecognizer.recognize(clip, NowPlayingStore.getApiToken(this))) {
-                      is AudDRecognizer.Result.Match -> {
+                  when (val res = AcrCloudRecognizer.recognize(clip, NowPlayingStore.getAcrConfig(this))) {
+                      is AcrCloudRecognizer.Result.Match -> {
                           consecutiveMisses = 0
                           NowPlayingStore.update(this, res.title, res.artist, source = "online")
-                          updateStatus("Matched (Online): ${res.title} by ${res.artist}")
+                          updateStatus("Matched (ACRCloud): ${res.title} by ${res.artist}")
                           notifySurfaces(this)
                           scheduleNextWake(90_000L)
                       }
-                      is AudDRecognizer.Result.NoMatch -> {
+                      is AcrCloudRecognizer.Result.NoMatch -> {
                           updateStatus(res.reason)
                           onSilenceOrMiss()
                       }
@@ -1033,7 +1067,7 @@ jobs:
                   return NotificationCompat.Builder(this, channelId)
                       .setSmallIcon(R.drawable.ic_pixel_music_note)
                       .setContentTitle("Now Playing")
-                      .setContentText("Offline DB first • Online fallback active")
+                      .setContentText("Offline DB first • ACRCloud fallback active")
                       .setOngoing(true)
                       .setSilent(true)
                       .build()
@@ -1342,7 +1376,7 @@ jobs:
           }
           EOF
 
-          # 19. MainActivity.kt (Live Status Banner + Recognize Now + Sliders + History)
+          # 19. MainActivity.kt (ACRCloud Config + Live Status + Sliders + History)
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/ui/MainActivity.kt
           package com.s25.ambientmusic.ui
 
@@ -1425,7 +1459,7 @@ jobs:
                       typeface = Typeface.DEFAULT_BOLD
                   }
                   val subtitle = TextView(this).apply {
-                      text = "Offline AMM DB first • Online AudD fallback • cpu0–cpu5 • BitChord"
+                      text = "Offline AMM DB first • ACRCloud fallback • cpu0–cpu5 • BitChord"
                       textSize = 13f
                       setPadding(0, dp(4), 0, dp(12))
                   }
@@ -1445,7 +1479,7 @@ jobs:
                   }
 
                   val btnRecognizeNow = Button(this).apply {
-                      text = "Recognize Now (Test Offline DB → AudD)"
+                      text = "Recognize Now (Offline DB → ACRCloud)"
                       setOnClickListener {
                           if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO)
                               != PackageManager.PERMISSION_GRANTED
@@ -1461,16 +1495,30 @@ jobs:
                       }
                   }
 
-                  val tokenInput = EditText(this).apply {
-                      hint = "AudD API Token (get free 300-req token at dashboard.audd.io)"
-                      setText(NowPlayingStore.getApiToken(this@MainActivity))
+                  // ACRCloud Config Fields
+                  val acr = NowPlayingStore.getAcrConfig(this)
+                  val hostInput = EditText(this).apply {
+                      hint = "ACRCloud Host (e.g. identify-ap-southeast-1.acrcloud.com)"
+                      setText(acr.host)
                   }
-
-                  val btnSaveToken = Button(this).apply {
-                      text = "Save AudD Token"
+                  val keyInput = EditText(this).apply {
+                      hint = "ACRCloud Access Key"
+                      setText(acr.accessKey)
+                  }
+                  val secretInput = EditText(this).apply {
+                      hint = "ACRCloud Access Secret"
+                      setText(acr.accessSecret)
+                  }
+                  val btnSaveAcr = Button(this).apply {
+                      text = "Save ACRCloud Credentials"
                       setOnClickListener {
-                          NowPlayingStore.setApiToken(this@MainActivity, tokenInput.text.toString())
-                          Toast.makeText(this@MainActivity, "Token saved", Toast.LENGTH_SHORT).show()
+                          NowPlayingStore.setAcrConfig(
+                              this@MainActivity,
+                              hostInput.text.toString(),
+                              keyInput.text.toString(),
+                              secretInput.text.toString()
+                          )
+                          Toast.makeText(this@MainActivity, "ACRCloud saved", Toast.LENGTH_SHORT).show()
                       }
                   }
 
@@ -1639,7 +1687,8 @@ jobs:
                   }
 
                   listOf(
-                      title, subtitle, statusView, btnRecognizeNow, tokenInput, btnSaveToken,
+                      title, subtitle, statusView, btnRecognizeNow,
+                      hostInput, keyInput, secretInput, btnSaveAcr,
                       btnPerms, btnAmmBridge, btnShizuku, btnStart, btnStop, btnLockOverlay,
                       posTitle, tvY, seekY, tvX, seekX, btnResetPos,
                       historyHeaderRow, historyContainer
@@ -1705,7 +1754,7 @@ jobs:
                           typeface = Typeface.DEFAULT_BOLD
                           setTextColor(Color.WHITE)
                       }
-                      val badge = if (track.source == "offline_db") "Offline DB" else "Online"
+                      val badge = if (track.source == "offline_db") "Offline DB" else "ACRCloud"
                       val tvMeta = TextView(this).apply {
                           text = "${track.artist}  •  ${timeFormat.format(Date(track.timestamp))}  •  $badge"
                           textSize = 12f
@@ -1739,6 +1788,6 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: NowPlaying-S25-Fixed-APK
+          name: NowPlaying-S25-ACRCloud-APK
           path: app/build/outputs/apk/debug/app-debug.apk
           retention-days: 14
