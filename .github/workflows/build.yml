@@ -1,4 +1,4 @@
-name: Build S25 Ambient Music (Fixed AMM + Shazam + Pixel Lock Icon)
+name: Build S25 Ambient Music (All Fixed)
 
 on:
   push:
@@ -93,8 +93,8 @@ jobs:
                   applicationId = "com.s25.ambientmusic"
                   minSdk = 34
                   targetSdk = 35
-                  versionCode = 10
-                  versionName = "1.9-s25-pixel-icon"
+                  versionCode = 11
+                  versionName = "2.0-s25-complete"
 
                   ndk {
                       abiFilters += "arm64-v8a"
@@ -213,7 +213,7 @@ jobs:
               android:notificationTimeout="500" />
           EOF
 
-          # 7. AndroidManifest.xml
+          # 7. AndroidManifest.xml (ADDED: com.kieronquinn.app.pixelambientmusic)
           cat << 'EOF' > app/src/main/AndroidManifest.xml
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
@@ -226,6 +226,7 @@ jobs:
               <queries>
                   <package android:name="com.music.bitchord" />
                   <package android:name="com.kieronquinn.app.ambientmusicmod" />
+                  <package android:name="com.kieronquinn.app.pixelambientmusic" />
                   <package android:name="com.kieronquinn.app.pixelambientservices" />
                   <package android:name="com.google.android.as" />
                   <package android:name="moe.shizuku.privileged.api" />
@@ -575,7 +576,7 @@ jobs:
           }
           EOF
 
-          # 13. AmmBridgeListener.kt (FIXED: Active-notification scan + broader format parsing)
+          # 13. AmmBridgeListener.kt (FIXED: Added com.kieronquinn.app.pixelambientmusic)
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/service/AmmBridgeListener.kt
           package com.s25.ambientmusic.service
 
@@ -591,6 +592,7 @@ jobs:
               companion object {
                   private val NOW_PLAYING_PACKAGES = setOf(
                       "com.kieronquinn.app.ambientmusicmod",
+                      "com.kieronquinn.app.pixelambientmusic",
                       "com.kieronquinn.app.pixelambientservices",
                       "com.google.android.as"
                   )
@@ -752,7 +754,7 @@ jobs:
           }
           EOF
 
-          # 15. ShazamRecognizer.kt (FIXED: Exact SongRec offsets + delta>=255 encoding)
+          # 15. ShazamRecognizer.kt
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/core/ShazamRecognizer.kt
           package com.s25.ambientmusic.core
 
@@ -860,7 +862,6 @@ jobs:
                   val re = DoubleArray(2048)
                   val im = DoubleArray(2048)
 
-                  // FIXED: Exact SongRec positive modulo-256 neighbor offsets
                   val neighborOffsets = intArrayOf(
                       -53, -45, 165, 172, 179, 186, 193, 200,
                       214, 221, 228, 235, 242, 249
@@ -887,7 +888,6 @@ jobs:
                           curFft[b] = if (p > 1e-10) p else 1e-10
                       }
 
-                      // Peak spreading across frequency & time
                       val curSpread = spreadOutputs[curIdx]
                       System.arraycopy(curFft, 0, curSpread, 0, 1025)
                       for (b in 0 until 1021) {
@@ -903,7 +903,6 @@ jobs:
 
                       numFfts++
 
-                      // Peak recognition
                       if (numFfts >= 47) {
                           val fft46 = fftOutputs[(numFfts - 46) and 255]
                           val spread49 = spreadOutputs[(numFfts - 49) and 255]
@@ -955,7 +954,6 @@ jobs:
                       val bandBuf = ByteArrayOutputStream()
                       var lastPass = 0
                       for (p in peaks) {
-                          // FIXED: Always write delta byte (0x00) after 0xff + uint32 passNumber
                           if (p.passNumber - lastPass >= 255) {
                               bandBuf.write(0xff)
                               bandBuf.write(intLe(p.passNumber))
@@ -979,11 +977,11 @@ jobs:
                   val buf = ByteBuffer.allocate(totalSize).order(ByteOrder.LITTLE_ENDIAN)
 
                   buf.putInt(0xcafe2580.toInt())
-                  buf.putInt(0) // CRC32 placeholder
+                  buf.putInt(0)
                   buf.putInt(totalSize - 48)
                   buf.putInt(0x94119c00.toInt())
                   buf.putInt(0); buf.putInt(0); buf.putInt(0)
-                  buf.putInt(3 shl 27) // 16000 Hz
+                  buf.putInt(3 shl 27)
                   buf.putInt(0); buf.putInt(0)
                   buf.putInt(pcm.size + (16000 * 0.24).toInt())
                   buf.putInt((15 shl 19) + 0x40000)
@@ -1052,7 +1050,7 @@ jobs:
           }
           EOF
 
-          # 16. AmbientListeningService.kt (FIXED: 12s adaptive AMM poll + active notif scan + listening state)
+          # 16. AmbientListeningService.kt (FIXED: Smartspacer notifyChange by provider class)
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/service/AmbientListeningService.kt
           package com.s25.ambientmusic.service
 
@@ -1085,6 +1083,7 @@ jobs:
           import com.s25.ambientmusic.core.NativeAudioUtils
           import com.s25.ambientmusic.core.NowPlayingStore
           import com.s25.ambientmusic.core.ShazamRecognizer
+          import com.s25.ambientmusic.smartspacer.NowPlayingTargetProvider
           import kotlinx.coroutines.CoroutineScope
           import kotlinx.coroutines.SupervisorJob
           import kotlinx.coroutines.asCoroutineDispatcher
@@ -1204,7 +1203,6 @@ jobs:
                       updateStatus("Manual check → Asking AMM Offline DB...")
                   }
 
-                  // Tier 1: Trigger AMM offline DB and poll every 500ms for up to 12s
                   val startTs = System.currentTimeMillis()
                   if (AmmTrigger.triggerOfflineRecognition(this)) {
                       for (step in 1..24) {
@@ -1215,7 +1213,6 @@ jobs:
                               scheduleNextWake(90_000L)
                               return
                           }
-                          // Also scan active notifications after 3s in case event was missed
                           if (step >= 6 && step % 3 == 0 && AmmBridgeListener.scanActiveNotifications(this)) {
                               consecutiveMisses = 0
                               scheduleNextWake(90_000L)
@@ -1224,7 +1221,6 @@ jobs:
                       }
                   }
 
-                  // Tier 2: Offline DB missed -> Capture 6s clip & query Keyless Shazam
                   updateStatus("Offline DB missed → Checking Shazam...")
                   val clip = capturePcm(sampleRate, durationSec = 6) ?: run {
                       updateStatus("Mic capture failed for Shazam")
@@ -1346,7 +1342,7 @@ jobs:
                   fun notifySurfaces(context: Context) {
                       SmartspacerTargetProvider.notifyChange(
                           context,
-                          "${context.packageName}.smartspacer.target"
+                          NowPlayingTargetProvider::class.java
                       )
                       context.sendBroadcast(
                           Intent(ACTION_TRACK_UPDATED).setPackage(context.packageName)
@@ -1412,7 +1408,7 @@ jobs:
           }
           EOF
 
-          # 18. Movable Pixel Lock Screen Overlay (Always shows small Recognize Now icon when idle!)
+          # 18. Movable Pixel Lock Screen Overlay (FIXED: Clean re-layout + 2-line wrap + no clipping)
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/ui/LockScreenOverlayService.kt
           package com.s25.ambientmusic.ui
 
@@ -1496,8 +1492,10 @@ jobs:
                   }
 
                   val density = resources.displayMetrics.density
+                  val screenW = resources.displayMetrics.widthPixels
                   val track = NowPlayingStore.current(this)
                   val listening = NowPlayingStore.isListening(this)
+                  val maxTextWidth = (screenW * 0.72f).toInt()
 
                   if (containerView == null) {
                       val circleSize = (36 * density).toInt()
@@ -1522,10 +1520,14 @@ jobs:
                           setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
                           typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
                           setShadowLayer(4f * density, 0f, 1f * density, 0xCC000000.toInt())
-                          maxLines = 1
+                          maxLines = 2
                           ellipsize = TextUtils.TruncateAt.END
-                          maxWidth = (resources.displayMetrics.widthPixels * 0.72f).toInt()
-                          setPadding((10 * density).toInt(), 0, (4 * density).toInt(), 0)
+                          maxWidth = maxTextWidth
+                          layoutParams = LinearLayout.LayoutParams(
+                              LinearLayout.LayoutParams.WRAP_CONTENT,
+                              LinearLayout.LayoutParams.WRAP_CONTENT
+                          )
+                          setPadding((10 * density).toInt(), 0, (6 * density).toInt(), 0)
                       }
                       labelView = tv
 
@@ -1552,7 +1554,7 @@ jobs:
                       val row = LinearLayout(this).apply {
                           orientation = LinearLayout.HORIZONTAL
                           gravity = Gravity.CENTER_VERTICAL
-                          setPadding((8 * density).toInt(), (6 * density).toInt(), (8 * density).toInt(), (6 * density).toInt())
+                          setPadding((10 * density).toInt(), (6 * density).toInt(), (10 * density).toInt(), (6 * density).toInt())
                           addView(noteCircle)
                           addView(tv)
 
@@ -1573,7 +1575,8 @@ jobs:
                                           isDragging = true
                                       }
                                       if (isDragging) {
-                                          params.x = startX + dx
+                                          val maxX = (screenW * 0.35f).toInt()
+                                          params.x = (startX + dx).coerceIn(-maxX, maxX)
                                           params.y = (startY + dy).coerceAtLeast(0)
                                           runCatching { wm.updateViewLayout(v, params) }
                                       }
@@ -1590,7 +1593,6 @@ jobs:
                                           val currentTrack = NowPlayingStore.current(this@LockScreenOverlayService)
                                           val tappedIcon = event.x <= (circleSize + (14 * density))
                                           if (currentTrack == null || tappedIcon) {
-                                              // Trigger Recognize Now directly from Lock Screen
                                               runCatching {
                                                   ContextCompat.startForegroundService(
                                                       this@LockScreenOverlayService,
@@ -1599,7 +1601,6 @@ jobs:
                                                   )
                                               }
                                           } else {
-                                              // Tap on song text opens BitChord
                                               runCatching {
                                                   startActivity(
                                                       BitChordLauncher.createIntent(
@@ -1619,12 +1620,6 @@ jobs:
                       }
                       containerView = row
                       runCatching { wm.addView(row, params) }
-                  } else {
-                      overlayParams?.let { params ->
-                          params.x = (NowPlayingStore.getLockOffsetXDp(this) * density).toInt()
-                          params.y = (NowPlayingStore.getLockOffsetYDp(this) * density).toInt()
-                          containerView?.let { runCatching { wm.updateViewLayout(it, params) } }
-                      }
                   }
 
                   when {
@@ -1637,8 +1632,21 @@ jobs:
                           labelView?.text = "${track.title} by ${track.artist}"
                       }
                       else -> {
-                          // Idle: show only the small Pixel-style circular Recognize Now icon
                           labelView?.visibility = View.GONE
+                          labelView?.text = ""
+                      }
+                  }
+
+                  // Force clean re-measure & layout update so WRAP_CONTENT never clips text
+                  containerView?.let { row ->
+                      overlayParams?.let { params ->
+                          val maxX = (screenW * 0.35f).toInt()
+                          params.x = (NowPlayingStore.getLockOffsetXDp(this) * density).toInt().coerceIn(-maxX, maxX)
+                          params.y = (NowPlayingStore.getLockOffsetYDp(this) * density).toInt()
+                          params.width = WindowManager.LayoutParams.WRAP_CONTENT
+                          params.height = WindowManager.LayoutParams.WRAP_CONTENT
+                          row.requestLayout()
+                          runCatching { wm.updateViewLayout(row, params) }
                       }
                   }
               }
@@ -1663,7 +1671,7 @@ jobs:
           }
           EOF
 
-          # 19. MainActivity.kt (Bridge connection status + Live Diagnostics + Sliders + History)
+          # 19. MainActivity.kt
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/ui/MainActivity.kt
           package com.s25.ambientmusic.ui
 
@@ -2054,6 +2062,6 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: NowPlaying-S25-PixelIcon-APK
+          name: NowPlaying-S25-Complete-APK
           path: app/build/outputs/apk/debug/app-debug.apk
           retention-days: 14
