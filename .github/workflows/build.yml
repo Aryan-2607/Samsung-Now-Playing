@@ -1,4 +1,4 @@
-name: Build S25 Ambient Music (Hybrid + ACRCloud)
+name: Build S25 Ambient Music (Hybrid + Keyless Shazam)
 
 on:
   push:
@@ -29,7 +29,7 @@ jobs:
         with:
           gradle-version: 8.11.1
 
-      - name: Scaffold S25 Ambient Music Project (ACRCloud)
+      - name: Scaffold S25 Ambient Music Project (Keyless Shazam)
         run: |
           mkdir -p app/src/main/cpp \
                    app/src/main/assets \
@@ -93,8 +93,8 @@ jobs:
                   applicationId = "com.s25.ambientmusic"
                   minSdk = 34
                   targetSdk = 35
-                  versionCode = 8
-                  versionName = "1.7-s25-acrcloud"
+                  versionCode = 9
+                  versionName = "1.8-s25-shazam"
 
                   ndk {
                       abiFilters += "arm64-v8a"
@@ -424,7 +424,7 @@ jobs:
           }
           EOF
 
-          # 12. NowPlayingStore.kt (Track state, History, Lock Screen X/Y, + ACRCloud credentials)
+          # 12. NowPlayingStore.kt (Track state, 200-song History, Lock Screen X/Y, Live Status)
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/core/NowPlayingStore.kt
           package com.s25.ambientmusic.core
 
@@ -443,7 +443,6 @@ jobs:
               private const val DEDUP_WINDOW_MS = 300_000L
 
               data class Track(val title: String, val artist: String, val source: String, val timestamp: Long)
-              data class AcrConfig(val host: String, val accessKey: String, val accessSecret: String)
 
               fun setStatus(context: Context, status: String) {
                   context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
@@ -482,7 +481,7 @@ jobs:
                   if (System.currentTimeMillis() - ts > EXPIRY_MS) return null
                   val title = sp.getString("title", null) ?: return null
                   val artist = sp.getString("artist", "") ?: ""
-                  val source = sp.getString("source", "online") ?: "online"
+                  val source = sp.getString("source", "shazam") ?: "shazam"
                   return Track(title, artist, source, ts)
               }
 
@@ -508,24 +507,6 @@ jobs:
                       .apply()
               }
 
-              fun getAcrConfig(context: Context): AcrConfig {
-                  val sp = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                  return AcrConfig(
-                      host = sp.getString("acr_host", "")?.trim().orEmpty(),
-                      accessKey = sp.getString("acr_key", "")?.trim().orEmpty(),
-                      accessSecret = sp.getString("acr_secret", "")?.trim().orEmpty()
-                  )
-              }
-
-              fun setAcrConfig(context: Context, host: String, key: String, secret: String) {
-                  val cleanHost = host.trim().removePrefix("https://").removePrefix("http://").trimEnd('/')
-                  context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-                      .putString("acr_host", cleanHost)
-                      .putString("acr_key", key.trim())
-                      .putString("acr_secret", secret.trim())
-                      .apply()
-              }
-
               fun getHistory(context: Context): List<Track> {
                   val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                       .getString(KEY_HISTORY, "[]") ?: "[]"
@@ -537,7 +518,7 @@ jobs:
                           Track(
                               title = obj.optString("title", ""),
                               artist = obj.optString("artist", ""),
-                              source = obj.optString("source", "online"),
+                              source = obj.optString("source", "shazam"),
                               timestamp = obj.optLong("ts", 0L)
                           )
                       )
@@ -703,13 +684,12 @@ jobs:
           }
           EOF
 
-          # 15. AcrCloudRecognizer.kt (Official ACRCloud REST API with HMAC-SHA1)
-          cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/core/AcrCloudRecognizer.kt
+          # 15. ShazamRecognizer.kt (Pure-Kotlin Keyless Shazam Fingerprinter + Discovery API)
+          cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/core/ShazamRecognizer.kt
           package com.s25.ambientmusic.core
 
           import android.util.Base64
           import okhttp3.MediaType.Companion.toMediaType
-          import okhttp3.MultipartBody
           import okhttp3.OkHttpClient
           import okhttp3.Request
           import okhttp3.RequestBody.Companion.toRequestBody
@@ -717,108 +697,286 @@ jobs:
           import java.io.ByteArrayOutputStream
           import java.nio.ByteBuffer
           import java.nio.ByteOrder
+          import java.util.TimeZone
+          import java.util.UUID
           import java.util.concurrent.TimeUnit
-          import javax.crypto.Mac
-          import javax.crypto.spec.SecretKeySpec
+          import java.util.zip.CRC32
+          import kotlin.math.PI
+          import kotlin.math.cos
+          import kotlin.math.ln
+          import kotlin.math.max
+          import kotlin.math.sin
 
-          object AcrCloudRecognizer {
+          object ShazamRecognizer {
+
               private val client = OkHttpClient.Builder()
                   .connectTimeout(10, TimeUnit.SECONDS)
                   .readTimeout(15, TimeUnit.SECONDS)
                   .build()
+
+              private val hannWindow = DoubleArray(2048) { i ->
+                  0.5 - 0.5 * cos(2.0 * PI * (i + 1) / 2049.0)
+              }
 
               sealed class Result {
                   data class Match(val title: String, val artist: String) : Result()
                   data class NoMatch(val reason: String) : Result()
               }
 
-              fun recognize(pcm16k: ShortArray, config: NowPlayingStore.AcrConfig): Result {
-                  if (config.host.isEmpty() || config.accessKey.isEmpty() || config.accessSecret.isEmpty()) {
-                      return Result.NoMatch("ACRCloud not configured (add Host, Key & Secret)")
+              private data class Peak(val passNumber: Int, val magnitude: Int, val freqBin: Int)
+
+              fun recognize(pcm16k: ShortArray): Result {
+                  val sigUri = generateSignatureUri(pcm16k)
+                  val sampleMs = (pcm16k.size * 1000L) / 16000L
+                  val nowMs = System.currentTimeMillis()
+                  val uuid1 = UUID.randomUUID().toString().uppercase()
+                  val uuid2 = UUID.randomUUID().toString().uppercase()
+
+                  val payload = JSONObject().apply {
+                      put("geolocation", JSONObject().apply {
+                          put("altitude", 300)
+                          put("latitude", 45)
+                          put("longitude", 2)
+                      })
+                      put("signature", JSONObject().apply {
+                          put("samplems", sampleMs)
+                          put("timestamp", nowMs)
+                          put("uri", sigUri)
+                      })
+                      put("timestamp", nowMs)
+                      put("timezone", TimeZone.getDefault().id)
                   }
 
-                  val wavBytes = encodeWav(pcm16k, sampleRate = 16000)
-                  val timestamp = (System.currentTimeMillis() / 1000L).toString()
-                  val stringToSign = "POST\n/v1/identify\n${config.accessKey}\naudio\n1\n$timestamp"
-                  val signature = hmacSha1Base64(stringToSign, config.accessSecret)
-
-                  val body = MultipartBody.Builder()
-                      .setType(MultipartBody.FORM)
-                      .addFormDataPart("sample", "clip.wav", wavBytes.toRequestBody("audio/wav".toMediaType()))
-                      .addFormDataPart("sample_bytes", wavBytes.size.toString())
-                      .addFormDataPart("access_key", config.accessKey)
-                      .addFormDataPart("data_type", "audio")
-                      .addFormDataPart("signature_version", "1")
-                      .addFormDataPart("signature", signature)
-                      .addFormDataPart("timestamp", timestamp)
-                      .build()
+                  val url = "https://amp.shazam.com/discovery/v5/en/US/android/-/tag/$uuid1/$uuid2" +
+                      "?sync=true&webv3=true&sampling=true&connected=&shazamapiversion=v3&sharehub=true&video=v3"
 
                   val req = Request.Builder()
-                      .url("https://${config.host}/v1/identify")
-                      .post(body)
+                      .url(url)
+                      .header("User-Agent", "Dalvik/2.1.0 (Linux; U; Android 15; SM-S931B Build/AP3A.240905.015)")
+                      .header("Content-Language", "en_US")
+                      .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
                       .build()
 
                   return runCatching {
                       client.newCall(req).execute().use { resp ->
                           val text = resp.body?.string().orEmpty()
-                          if (!resp.isSuccessful) return Result.NoMatch("ACRCloud HTTP ${resp.code}")
+                          if (!resp.isSuccessful) return Result.NoMatch("Shazam HTTP ${resp.code}")
                           val json = JSONObject(text)
-                          val status = json.optJSONObject("status")
-                          val code = status?.optInt("code", -1) ?: -1
-                          if (code != 0) {
-                              val msg = status?.optString("msg", "No match") ?: "No match"
-                              return Result.NoMatch("ACRCloud: $msg")
-                          }
-                          val musicArr = json.optJSONObject("metadata")?.optJSONArray("music")
-                          val first = musicArr?.optJSONObject(0)
-                              ?: return Result.NoMatch("ACRCloud: No song match")
-                          val title = first.optString("title", "").trim()
-                          val artistsArr = first.optJSONArray("artists")
-                          val artist = artistsArr?.optJSONObject(0)?.optString("name", "")?.trim().orEmpty()
+                          val track = json.optJSONObject("track")
+                              ?: return Result.NoMatch("Shazam: No song match")
+                          val title = track.optString("title", "").trim()
+                          val artist = track.optString("subtitle", "").trim()
                           if (title.isNotEmpty()) {
                               Result.Match(title, artist.ifEmpty { "Unknown Artist" })
                           } else {
-                              Result.NoMatch("ACRCloud: Empty title")
+                              Result.NoMatch("Shazam: Empty title")
                           }
                       }
                   }.getOrElse { Result.NoMatch("Network error: ${it.message}") }
               }
 
-              private fun hmacSha1Base64(data: String, secret: String): String {
-                  val mac = Mac.getInstance("HmacSHA1")
-                  mac.init(SecretKeySpec(secret.toByteArray(Charsets.UTF_8), "HmacSHA1"))
-                  val raw = mac.doFinal(data.toByteArray(Charsets.UTF_8))
-                  return Base64.encodeToString(raw, Base64.NO_WRAP)
+              private fun generateSignatureUri(pcm: ShortArray): String {
+                  val ringInput = DoubleArray(2048)
+                  var ringPos = 0
+
+                  val fftOutputs = Array(256) { DoubleArray(1025) }
+                  val spreadOutputs = Array(256) { DoubleArray(1025) }
+                  var numFfts = 0
+
+                  val bands = Array(4) { ArrayList<Peak>() }
+                  val re = DoubleArray(2048)
+                  val im = DoubleArray(2048)
+
+                  val neighborOffsets = intArrayOf(
+                      -53, -45, -165, -172, -179, -186, -193, -200,
+                      -214, -221, -228, -235, -242, -249
+                  )
+
+                  var offset = 0
+                  while (offset + 128 <= pcm.size) {
+                      for (i in 0 until 128) {
+                          ringInput[ringPos] = pcm[offset + i].toDouble()
+                          ringPos = (ringPos + 1) and 2047
+                      }
+                      offset += 128
+
+                      for (i in 0 until 2048) {
+                          re[i] = ringInput[(ringPos + i) and 2047] * hannWindow[i]
+                          im[i] = 0.0
+                      }
+                      fft2048(re, im)
+
+                      val curIdx = numFfts and 255
+                      val curFft = fftOutputs[curIdx]
+                      for (b in 0..1024) {
+                          val p = (re[b] * re[b] + im[b] * im[b]) / 131072.0
+                          curFft[b] = if (p > 1e-10) p else 1e-10
+                      }
+
+                      // Peak spreading across frequency & time
+                      val curSpread = spreadOutputs[curIdx]
+                      System.arraycopy(curFft, 0, curSpread, 0, 1025)
+                      for (b in 0 until 1021) {
+                          curSpread[b] = max(curSpread[b], max(curSpread[b + 1], curSpread[b + 2]))
+                      }
+                      val spreadBack = intArrayOf(-2, -4, -7)
+                      for (back in spreadBack) {
+                          val prevSpread = spreadOutputs[(numFfts + back) and 255]
+                          for (b in 0 until 1025) {
+                              if (curSpread[b] > prevSpread[b]) prevSpread[b] = curSpread[b]
+                          }
+                      }
+
+                      numFfts++
+
+                      // Peak recognition
+                      if (numFfts >= 47) {
+                          val fft46 = fftOutputs[(numFfts - 46) and 255]
+                          val spread49 = spreadOutputs[(numFfts - 49) and 255]
+                          val passNumber = numFfts - 46
+
+                          for (bin in 10 until 1015) {
+                              val v = fft46[bin]
+                              if (v >= 1.0 / 64.0 && v >= spread49[bin - 1]) {
+                                  var maxNeighbor = 0.0
+                                  for (no in neighborOffsets) {
+                                      val nv = spreadOutputs[(numFfts + no) and 255][bin - 1]
+                                      if (nv > maxNeighbor) maxNeighbor = nv
+                                  }
+                                  if (v > maxNeighbor) {
+                                      val peakMag = ln(max(1.0 / 64.0, v)) * 1477.3 + 6144.0
+                                      val beforeMag = ln(max(1.0 / 64.0, fft46[bin - 1])) * 1477.3 + 6144.0
+                                      val afterMag = ln(max(1.0 / 64.0, fft46[bin + 1])) * 1477.3 + 6144.0
+
+                                      val var1 = peakMag * 2.0 - beforeMag - afterMag
+                                      if (var1 > 0.0) {
+                                          val var2 = (afterMag - beforeMag) * 32.0 / var1
+                                          val correctedBin = (bin * 64 + var2.toInt())
+                                          val freqHz = correctedBin * (16000.0 / 2.0 / 1024.0 / 64.0)
+                                          val bandIdx = when {
+                                              freqHz >= 250.0 && freqHz < 520.0 -> 0
+                                              freqHz >= 520.0 && freqHz < 1450.0 -> 1
+                                              freqHz >= 1450.0 && freqHz < 3500.0 -> 2
+                                              freqHz >= 3500.0 && freqHz <= 5500.0 -> 3
+                                              else -> -1
+                                          }
+                                          if (bandIdx != -1) {
+                                              bands[bandIdx].add(
+                                                  Peak(passNumber, peakMag.toInt().coerceIn(0, 65535), correctedBin.coerceIn(0, 65535))
+                                              )
+                                          }
+                                      }
+                                  }
+                              }
+                          }
+                      }
+                  }
+
+                  // Encode binary Shazam signature
+                  val bodyOut = ByteArrayOutputStream()
+                  for (bandIdx in 0..3) {
+                      val peaks = bands[bandIdx]
+                      if (peaks.isEmpty()) continue
+                      val bandBuf = ByteArrayOutputStream()
+                      var lastPass = 0
+                      for (p in peaks) {
+                          val delta = p.passNumber - lastPass
+                          if (delta >= 255) {
+                              bandBuf.write(0xff)
+                              bandBuf.write(intLe(p.passNumber))
+                          } else {
+                              bandBuf.write(delta and 0xff)
+                          }
+                          bandBuf.write(shortLe(p.magnitude))
+                          bandBuf.write(shortLe(p.freqBin))
+                          lastPass = p.passNumber
+                      }
+                      val rawBand = bandBuf.toByteArray()
+                      bodyOut.write(intLe(0x60030040 + bandIdx))
+                      bodyOut.write(intLe(rawBand.size))
+                      bodyOut.write(rawBand)
+                      val pad = (4 - (rawBand.size % 4)) % 4
+                      for (i in 0 until pad) bodyOut.write(0)
+                  }
+
+                  val contents = bodyOut.toByteArray()
+                  val totalSize = 48 + 8 + contents.size
+                  val buf = ByteBuffer.allocate(totalSize).order(ByteOrder.LITTLE_ENDIAN)
+
+                  buf.putInt(0xcafe2580.toInt())
+                  buf.putInt(0) // CRC32 placeholder
+                  buf.putInt(totalSize - 48)
+                  buf.putInt(0x94119c00.toInt())
+                  buf.putInt(0); buf.putInt(0); buf.putInt(0)
+                  buf.putInt(3 shl 27) // 16000 Hz
+                  buf.putInt(0); buf.putInt(0)
+                  buf.putInt(pcm.size + (16000 * 0.24).toInt())
+                  buf.putInt((15 shl 19) + 0x40000)
+
+                  buf.putInt(0x40000000)
+                  buf.putInt(contents.size)
+                  buf.put(contents)
+
+                  val bytes = buf.array()
+                  val crc = CRC32().apply { update(bytes, 8, bytes.size - 8) }.value.toInt()
+                  ByteBuffer.wrap(bytes, 4, 4).order(ByteOrder.LITTLE_ENDIAN).putInt(crc)
+
+                  return "data:audio/vnd.shazam.sig;base64," + Base64.encodeToString(bytes, Base64.NO_WRAP)
               }
 
-              private fun encodeWav(pcm: ShortArray, sampleRate: Int): ByteArray {
-                  val dataSize = pcm.size * 2
-                  val out = ByteArrayOutputStream(44 + dataSize)
-                  val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
-                      put("RIFF".toByteArray())
-                      putInt(36 + dataSize)
-                      put("WAVE".toByteArray())
-                      put("fmt ".toByteArray())
-                      putInt(16)
-                      putShort(1)
-                      putShort(1)
-                      putInt(sampleRate)
-                      putInt(sampleRate * 2)
-                      putShort(2)
-                      putShort(16)
-                      put("data".toByteArray())
-                      putInt(dataSize)
+              private fun intLe(v: Int): ByteArray =
+                  ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(v).array()
+
+              private fun shortLe(v: Int): ByteArray =
+                  ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN).putShort(v.toShort()).array()
+
+              private fun fft2048(re: DoubleArray, im: DoubleArray) {
+                  val n = 2048
+                  var j = 0
+                  for (i in 1 until n) {
+                      var bit = n shr 1
+                      while (j and bit != 0) {
+                          j = j xor bit
+                          bit = bit shr 1
+                      }
+                      j = j xor bit
+                      if (i < j) {
+                          val tr = re[i]; re[i] = re[j]; re[j] = tr
+                          val ti = im[i]; im[i] = im[j]; im[j] = ti
+                      }
                   }
-                  out.write(header.array())
-                  val pcmBuf = ByteBuffer.allocate(dataSize).order(ByteOrder.LITTLE_ENDIAN)
-                  for (s in pcm) pcmBuf.putShort(s)
-                  out.write(pcmBuf.array())
-                  return out.toByteArray()
+                  var len = 2
+                  while (len <= n) {
+                      val half = len shr 1
+                      val ang = -2.0 * PI / len
+                      val wLenR = cos(ang)
+                      val wLenI = sin(ang)
+                      var i = 0
+                      while (i < n) {
+                          var wR = 1.0
+                          var wI = 0.0
+                          for (k in 0 until half) {
+                              val uR = re[i + k]
+                              val uI = im[i + k]
+                              val vR = re[i + k + half] * wR - im[i + k + half] * wI
+                              val vI = re[i + k + half] * wI + im[i + k + half] * wR
+                              re[i + k] = uR + vR
+                              im[i + k] = uI + vI
+                              re[i + k + half] = uR - vR
+                              im[i + k + half] = uI - vI
+                              val nextWR = wR * wLenR - wI * wLenI
+                              wI = wR * wLenI + wI * wLenR
+                              wR = nextWR
+                          }
+                          i += len
+                      }
+                      len = len shl 1
+                  }
               }
           }
           EOF
 
-          # 16. AmbientListeningService.kt (Offline AMM DB -> ACRCloud online fallback)
+          # 16. AmbientListeningService.kt (Offline AMM DB -> Keyless Shazam fallback)
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/service/AmbientListeningService.kt
           package com.s25.ambientmusic.service
 
@@ -846,11 +1004,11 @@ jobs:
           import androidx.core.content.ContextCompat
           import com.kieronquinn.app.smartspacer.sdk.provider.SmartspacerTargetProvider
           import com.s25.ambientmusic.R
-          import com.s25.ambientmusic.core.AcrCloudRecognizer
           import com.s25.ambientmusic.core.AmmTrigger
           import com.s25.ambientmusic.core.MusicGateYamnet
           import com.s25.ambientmusic.core.NativeAudioUtils
           import com.s25.ambientmusic.core.NowPlayingStore
+          import com.s25.ambientmusic.core.ShazamRecognizer
           import kotlinx.coroutines.CoroutineScope
           import kotlinx.coroutines.SupervisorJob
           import kotlinx.coroutines.asCoroutineDispatcher
@@ -970,22 +1128,22 @@ jobs:
                       }
                   }
 
-                  // Tier 2: Offline DB missed -> Capture 6s clip & call ACRCloud online
-                  updateStatus("Offline DB missed → Checking ACRCloud online...")
+                  // Tier 2: Offline DB missed -> Capture 6s clip & query Keyless Shazam
+                  updateStatus("Offline DB missed → Checking Shazam...")
                   val clip = capturePcm(sampleRate, durationSec = 6) ?: run {
-                      updateStatus("Mic capture failed for ACRCloud")
+                      updateStatus("Mic capture failed for Shazam")
                       onSilenceOrMiss()
                       return
                   }
-                  when (val res = AcrCloudRecognizer.recognize(clip, NowPlayingStore.getAcrConfig(this))) {
-                      is AcrCloudRecognizer.Result.Match -> {
+                  when (val res = ShazamRecognizer.recognize(clip)) {
+                      is ShazamRecognizer.Result.Match -> {
                           consecutiveMisses = 0
-                          NowPlayingStore.update(this, res.title, res.artist, source = "online")
-                          updateStatus("Matched (ACRCloud): ${res.title} by ${res.artist}")
+                          NowPlayingStore.update(this, res.title, res.artist, source = "shazam")
+                          updateStatus("Matched (Shazam): ${res.title} by ${res.artist}")
                           notifySurfaces(this)
                           scheduleNextWake(90_000L)
                       }
-                      is AcrCloudRecognizer.Result.NoMatch -> {
+                      is ShazamRecognizer.Result.NoMatch -> {
                           updateStatus(res.reason)
                           onSilenceOrMiss()
                       }
@@ -1067,7 +1225,7 @@ jobs:
                   return NotificationCompat.Builder(this, channelId)
                       .setSmallIcon(R.drawable.ic_pixel_music_note)
                       .setContentTitle("Now Playing")
-                      .setContentText("Offline DB first • ACRCloud fallback active")
+                      .setContentText("Offline DB first • Keyless Shazam active")
                       .setOngoing(true)
                       .setSilent(true)
                       .build()
@@ -1376,7 +1534,7 @@ jobs:
           }
           EOF
 
-          # 19. MainActivity.kt (ACRCloud Config + Live Status + Sliders + History)
+          # 19. MainActivity.kt (Zero-Key UI + Live Status + Sliders + History)
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/ui/MainActivity.kt
           package com.s25.ambientmusic.ui
 
@@ -1393,7 +1551,6 @@ jobs:
           import android.provider.Settings
           import android.view.Gravity
           import android.widget.Button
-          import android.widget.EditText
           import android.widget.ImageView
           import android.widget.LinearLayout
           import android.widget.ScrollView
@@ -1459,7 +1616,7 @@ jobs:
                       typeface = Typeface.DEFAULT_BOLD
                   }
                   val subtitle = TextView(this).apply {
-                      text = "Offline AMM DB first • ACRCloud fallback • cpu0–cpu5 • BitChord"
+                      text = "Offline AMM DB first • Keyless Shazam fallback • cpu0–cpu5 • BitChord"
                       textSize = 13f
                       setPadding(0, dp(4), 0, dp(12))
                   }
@@ -1479,7 +1636,7 @@ jobs:
                   }
 
                   val btnRecognizeNow = Button(this).apply {
-                      text = "Recognize Now (Offline DB → ACRCloud)"
+                      text = "Recognize Now (Offline DB → Shazam)"
                       setOnClickListener {
                           if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO)
                               != PackageManager.PERMISSION_GRANTED
@@ -1492,33 +1649,6 @@ jobs:
                               Intent(this@MainActivity, AmbientListeningService::class.java)
                                   .setAction(AmbientListeningService.ACTION_RECOGNIZE_NOW)
                           )
-                      }
-                  }
-
-                  // ACRCloud Config Fields
-                  val acr = NowPlayingStore.getAcrConfig(this)
-                  val hostInput = EditText(this).apply {
-                      hint = "ACRCloud Host (e.g. identify-ap-southeast-1.acrcloud.com)"
-                      setText(acr.host)
-                  }
-                  val keyInput = EditText(this).apply {
-                      hint = "ACRCloud Access Key"
-                      setText(acr.accessKey)
-                  }
-                  val secretInput = EditText(this).apply {
-                      hint = "ACRCloud Access Secret"
-                      setText(acr.accessSecret)
-                  }
-                  val btnSaveAcr = Button(this).apply {
-                      text = "Save ACRCloud Credentials"
-                      setOnClickListener {
-                          NowPlayingStore.setAcrConfig(
-                              this@MainActivity,
-                              hostInput.text.toString(),
-                              keyInput.text.toString(),
-                              secretInput.text.toString()
-                          )
-                          Toast.makeText(this@MainActivity, "ACRCloud saved", Toast.LENGTH_SHORT).show()
                       }
                   }
 
@@ -1688,7 +1818,6 @@ jobs:
 
                   listOf(
                       title, subtitle, statusView, btnRecognizeNow,
-                      hostInput, keyInput, secretInput, btnSaveAcr,
                       btnPerms, btnAmmBridge, btnShizuku, btnStart, btnStop, btnLockOverlay,
                       posTitle, tvY, seekY, tvX, seekX, btnResetPos,
                       historyHeaderRow, historyContainer
@@ -1754,7 +1883,7 @@ jobs:
                           typeface = Typeface.DEFAULT_BOLD
                           setTextColor(Color.WHITE)
                       }
-                      val badge = if (track.source == "offline_db") "Offline DB" else "ACRCloud"
+                      val badge = if (track.source == "offline_db") "Offline DB" else "Shazam"
                       val tvMeta = TextView(this).apply {
                           text = "${track.artist}  •  ${timeFormat.format(Date(track.timestamp))}  •  $badge"
                           textSize = 12f
@@ -1788,6 +1917,6 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: NowPlaying-S25-ACRCloud-APK
+          name: NowPlaying-S25-Shazam-APK
           path: app/build/outputs/apk/debug/app-debug.apk
           retention-days: 14
