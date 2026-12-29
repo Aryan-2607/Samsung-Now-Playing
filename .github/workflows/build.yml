@@ -1,4 +1,4 @@
-name: Build S25 Ambient Music (Auto Loop + Interval Control)
+name: Build S25 Ambient Music (Optimized + YAMNet Fixed)
 
 on:
   push:
@@ -93,8 +93,8 @@ jobs:
                   applicationId = "com.s25.ambientmusic"
                   minSdk = 34
                   targetSdk = 35
-                  versionCode = 12
-                  versionName = "2.1-s25-autoloop"
+                  versionCode = 13
+                  versionName = "2.2-s25-yamnet-fixed"
 
                   ndk {
                       abiFilters += "arm64-v8a"
@@ -425,7 +425,7 @@ jobs:
           }
           EOF
 
-          # 12. NowPlayingStore.kt (Added Trigger Interval + 2-min Match Cooldown)
+          # 12. NowPlayingStore.kt
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/core/NowPlayingStore.kt
           package com.s25.ambientmusic.core
 
@@ -463,12 +463,6 @@ jobs:
               fun getPauseUntilMs(context: Context): Long {
                   return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                       .getLong(KEY_PAUSE_UNTIL, 0L)
-              }
-
-              fun clearPauseCooldown(context: Context) {
-                  context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-                      .putLong(KEY_PAUSE_UNTIL, 0L)
-                      .apply()
               }
 
               fun setListening(context: Context, listening: Boolean) {
@@ -729,7 +723,7 @@ jobs:
           }
           EOF
 
-          # 14. MusicGateYamnet.kt
+          # 14. MusicGateYamnet.kt (FIXED: Scans Singing 27 + Music/Genres 132..276 across full 2s clip)
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/core/MusicGateYamnet.kt
           package com.s25.ambientmusic.core
 
@@ -741,7 +735,6 @@ jobs:
 
           class MusicGateYamnet(context: Context) {
               private val interpreter: Interpreter
-              private val musicClassIndex = 137
 
               init {
                   val options = Interpreter.Options().apply {
@@ -755,12 +748,29 @@ jobs:
                   val frameSize = 15600
                   if (pcm16k.size < frameSize) return 0f
 
-                  val input = FloatArray(frameSize) { i -> pcm16k[i] / 32768.0f }
                   val outShape = interpreter.getOutputTensor(0).shape()
                   val scores = Array(outShape[0]) { FloatArray(outShape[1]) }
+                  val input = FloatArray(frameSize)
+                  var overallBest = 0f
 
-                  interpreter.run(input, scores)
-                  return scores.maxOfOrNull { it[musicClassIndex] } ?: 0f
+                  var offset = 0
+                  while (offset + frameSize <= pcm16k.size) {
+                      for (i in 0 until frameSize) {
+                          input[i] = pcm16k[offset + i] / 32768.0f
+                      }
+                      interpreter.run(input, scores)
+                      for (frame in scores) {
+                          val maxIdx = minOf(276, frame.lastIndex)
+                          if (frame.size > 27 && frame[27] > overallBest) {
+                              overallBest = frame[27] // Singing
+                          }
+                          for (idx in 132..maxIdx) { // Music + all genres/instruments
+                              if (frame[idx] > overallBest) overallBest = frame[idx]
+                          }
+                      }
+                      offset += frameSize
+                  }
+                  return overallBest
               }
 
               fun close() = interpreter.close()
@@ -1070,7 +1080,7 @@ jobs:
           }
           EOF
 
-          # 16. AmbientListeningService.kt (Continuous foreground loop + 2m match pause + charging bypass)
+          # 16. AmbientListeningService.kt (Instant manual wake + auto-loop)
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/service/AmbientListeningService.kt
           package com.s25.ambientmusic.service
 
@@ -1105,9 +1115,11 @@ jobs:
           import kotlinx.coroutines.SupervisorJob
           import kotlinx.coroutines.asCoroutineDispatcher
           import kotlinx.coroutines.cancel
+          import kotlinx.coroutines.channels.Channel
           import kotlinx.coroutines.delay
           import kotlinx.coroutines.isActive
           import kotlinx.coroutines.launch
+          import kotlinx.coroutines.withTimeoutOrNull
           import java.util.Locale
           import java.util.concurrent.Executors
 
@@ -1121,12 +1133,11 @@ jobs:
                   }, "S25-Ambient-DSP")
               }
               private val serviceScope = CoroutineScope(workerExecutor.asCoroutineDispatcher() + SupervisorJob())
+              private val manualWakeChannel = Channel<Unit>(Channel.CONFLATED)
 
               private lateinit var yamnet: MusicGateYamnet
               private lateinit var audioManager: AudioManager
               private var loopJob: Job? = null
-              @Volatile
-              private var manualRequested = false
 
               override fun onCreate() {
                   super.onCreate()
@@ -1145,7 +1156,7 @@ jobs:
                           return START_NOT_STICKY
                       }
                       ACTION_RECOGNIZE_NOW -> {
-                          manualRequested = true
+                          manualWakeChannel.trySend(Unit)
                       }
                   }
                   if (loopJob?.isActive != true) {
@@ -1168,8 +1179,7 @@ jobs:
                           val now = System.currentTimeMillis()
                           val intervalMs = NowPlayingStore.getTriggerIntervalSec(this@AmbientListeningService) * 1000L
 
-                          if (manualRequested) {
-                              manualRequested = false
+                          if (manualWakeChannel.tryReceive().isSuccess) {
                               executeCycle(force = true)
                               lastAutoRunMs = System.currentTimeMillis()
                               continue
@@ -1182,7 +1192,6 @@ jobs:
                               when {
                                   !shouldListenNow() -> {
                                       updateStatus("Paused (phone playing media / on call)")
-                                      // Check again in 5s so resuming after pausing media is fast
                                       lastAutoRunMs = now - intervalMs + 5_000L
                                   }
                                   !charging && now < pauseUntil -> {
@@ -1196,7 +1205,10 @@ jobs:
                                   }
                               }
                           }
-                          delay(1_000L)
+                          withTimeoutOrNull(1_000L) {
+                              manualWakeChannel.receive()
+                              manualWakeChannel.trySend(Unit)
+                          }
                       }
                   }
               }
@@ -1237,13 +1249,13 @@ jobs:
                           return
                       }
                       val prob = yamnet.musicProbability(gateSamples)
-                      if (prob < 0.10f) {
+                      if (prob < 0.15f) {
                           updateStatus(String.format(Locale.US, "No music (%.1f dBFS, YAMNet %.0f%%)", rms, prob * 100f))
                           clearActiveSong()
                           return
                       }
                       updateStatus(String.format(Locale.US, "Music heard (%.0f%%) → Asking AMM Offline DB...", prob * 100f))
-                      delay(300L) // Ensure mic is cleanly released before AMM grabs it
+                      delay(300L)
                   } else {
                       updateStatus("Manual check → Asking AMM Offline DB...")
                   }
@@ -1343,6 +1355,7 @@ jobs:
 
               override fun onDestroy() {
                   loopJob?.cancel()
+                  manualWakeChannel.close()
                   yamnet.close()
                   serviceScope.cancel()
                   workerExecutor.shutdown()
@@ -1419,7 +1432,6 @@ jobs:
               }
 
               override fun onDismiss(smartspacerId: String, targetId: String): Boolean {
-                  // Clears active track AND removes the 2-minute cooldown so triggering can resume
                   NowPlayingStore.clearCurrent(provideContext())
                   return true
               }
@@ -1688,7 +1700,7 @@ jobs:
           }
           EOF
 
-          # 19. MainActivity.kt (Added Trigger Interval Slider: 15s - 300s)
+          # 19. MainActivity.kt
           cat << 'EOF' > app/src/main/java/com/s25/ambientmusic/ui/MainActivity.kt
           package com.s25.ambientmusic.ui
 
@@ -1817,7 +1829,7 @@ jobs:
                       setPadding(0, dp(14), 0, dp(4))
                   }
                   val seekInterval = SeekBar(this).apply {
-                      max = 19 // (progress + 1) * 15 -> 15s..300s
+                      max = 19
                       progress = ((curInterval / 15) - 1).coerceIn(0, 19)
                       setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                           override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
@@ -2104,6 +2116,6 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: NowPlaying-S25-AutoLoop-APK
+          name: NowPlaying-S25-YamnetFixed-APK
           path: app/build/outputs/apk/debug/app-debug.apk
           retention-days: 14
